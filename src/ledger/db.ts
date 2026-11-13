@@ -134,6 +134,7 @@ export function openDb(path: string, busyMs = 2000): Db {
 	if (!sqliteAvailable()) throw new Error("node:sqlite is not available in this runtime");
 	const db = new sqlite!.DatabaseSync(path);
 	try {
+		if (path === ":memory:") db.exec("PRAGMA temp_store=MEMORY"); // ephemeral query sorts must not spill session text to temp files
 		db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyMs))}`);
 		db.exec("PRAGMA journal_mode=WAL");
 		db.exec("PRAGMA synchronous=NORMAL");

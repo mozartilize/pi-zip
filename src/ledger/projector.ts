@@ -1,4 +1,4 @@
-// The deterministic projector: the opened session's persisted entries -> its derived SQLite database. No model call, no judge, no
+// The deterministic projector: the opened session's canonical entries -> its derived SQLite database. No model call, no judge, no
 // write-time selection: every eligible text block goes through the same chunking. Replaying the same source gives the same rows.
 //
 // Reconciliation keeps no backfill cursor. events_seen holds one row per source entry in file order with a content hash; when those
@@ -17,8 +17,9 @@ import { hashEntry, kindOf, type SessionSource, sha256, textBlocks, tsOf } from 
 /** Bump whenever projection output changes for the same source: older databases are rebuilt when their session is opened. */
 export const PROJECTOR_VERSION = "1";
 
-/** `<session file without .jsonl>.memory.sqlite`, next to the session; PI_ZIP_MEMORY_DIR puts it in that directory instead. */
-export function dbPathFor(file: string, sessionId: string): string {
+/** Fileless sources always use RAM, even with PI_ZIP_MEMORY_DIR set. Saved sessions use a derived sidecar or the configured directory. */
+export function dbPathFor(file: string | null, sessionId: string): string {
+	if (file === null) return ":memory:";
 	const dir = process.env.PI_ZIP_MEMORY_DIR;
 	if (dir) return join(dir, `${sessionId.replace(/[^\w.-]/g, "_")}.memory.sqlite`);
 	return `${file.replace(/\.jsonl$/, "")}.memory.sqlite`;
@@ -71,7 +72,7 @@ export class Ledger {
 	}
 
 	/**
-	 * Bring the database in line with the opened session's complete persisted entry list (reuse, append or rebuild). The validity
+	 * Bring the database in line with the opened session's complete canonical entry list (reuse, append or rebuild). The validity
 	 * check always reads the whole list; `limit` only bounds how many entries this call projects (a large first open projects in
 	 * batches). Passing a shortened list instead would make a complete database look longer than its source and force a rebuild.
 	 */
@@ -102,7 +103,7 @@ export class Ledger {
 				resetDb(this.db);
 				for (const [k, v] of Object.entries(id)) setMeta(this.db, k, v);
 			}
-			setMeta(this.db, "source_file", src.file);
+			setMeta(this.db, "source_file", src.file ?? "");
 			this.project(src, from, end);
 		});
 		this.seen = end;

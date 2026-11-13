@@ -141,9 +141,18 @@ Set `PI_ZIP_LOOKUP=0` to disable lookup cues.
 
 ## Session memory and retrieval
 
-The fork maintains a SQLite database (`<session>.memory.sqlite`) next to the session file.
-`PI_ZIP_MEMORY_DIR` changes the storage directory.
+For a saved session, the fork maintains a SQLite database (`<session>.memory.sqlite`) next to the session file.
+`PI_ZIP_MEMORY_DIR` changes the storage directory for saved sessions.
 The database provides historical retrieval when context leaves the active window.
+
+With `--no-session`, the same index and retrieval pipeline uses SQLite `:memory:` over Pi's in-memory entries.
+No database, WAL/SHM sidecars, recall copies or decision logs are written for that session, even when `PI_ZIP_MEMORY_DIR` or
+`PI_ZIP_LEDGER` names a disk location. `zip_recall` can still return originals from the in-memory branch.
+Without the recall tool, the existing reread-only folding fallback remains in effect; file-based recall stays disabled.
+The RAM database closes on session switch or shutdown and cannot be resumed after process exit.
+A new saved session before its first disk flush also starts in RAM; once its JSONL exists, indexing rebuilds on disk automatically.
+`/zip-memory` reports `storage=memory` or `storage=disk`.
+This does not disable provider requests or non-content global cache statistics; `--no-session` is not a network-isolation mode.
 
 Key memory properties:
 - **Zero injection during full view:** Retrieval runs only after outputs fold or compact out of view.

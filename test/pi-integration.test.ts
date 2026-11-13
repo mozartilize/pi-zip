@@ -5,7 +5,7 @@ import { createEventBus, discoverAndLoadExtensions, ExtensionRunner, ModelRegist
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collapseSystemMessages, getCurrentSystemMessage, normalizeContext, resolveTranscript } from "@earendil-works/pi-ai";
 import { buildBlocks, calibrate, collapseSystem, editAllowed, UNIT, wireTokensOf } from "../src/plan.ts";
@@ -81,6 +81,7 @@ const shiftedFile = (agoMs: number, prose: number, early?: (sm: Any) => void) =>
 
 interface RigOpts {
 	file?: Any[]; // start from these session file entries (same entry ids in every rig built from them)
+	persistedFile?: string; // disk-log assertions need a genuinely saved session, not an ephemeral manager
 	tui?: boolean; // an interactive session (settle prepares, the away timer runs)
 	native?: boolean; // ctx.compact is Pi's compaction path (prepareCompaction, session_before_compact, appendCompaction)
 	idle?: boolean; // ctx.isIdle() while no run is active (default true)
@@ -96,8 +97,12 @@ interface RigOpts {
 }
 
 async function rig(setup: (sm: SessionManager) => void = populate, opts: RigOpts = {}) {
-	const sm = opts.file ? SessionManager.inMemory(CWD, undefined, structuredClone(opts.file)) : SessionManager.inMemory(CWD); // the manager appends to the array it is given
+	let sm = opts.file ? SessionManager.inMemory(CWD, undefined, structuredClone(opts.file)) : SessionManager.inMemory(CWD); // the manager appends to the array it is given
 	if (!opts.file) setup(sm);
+	if (opts.persistedFile) {
+		writeFileSync(opts.persistedFile, [sm.getHeader(), ...sm.getEntries()].map((e) => JSON.stringify(e)).join("\n") + "\n");
+		sm = SessionManager.open(opts.persistedFile, dirname(opts.persistedFile));
+	}
 	// the real loader, from the real entry file: exactly how `pi -e` loads the extension
 	const bus = createEventBus();
 	const source = process.env.PI_ZIP_TEST_SRC ?? fileURLToPath(new URL("../src", import.meta.url));
@@ -1115,6 +1120,46 @@ for (const order of ORDERS) describe(`real Pi: a summary prepared while the user
 		}
 	});
 
+	// A fallback is final only for the model whose call failed: after a switch away from it (an out-of-quota provider left for a working
+	// one), its fallback is not ready, the current model writes that cut, and that summary is the one Pi compacts with
+	test("a narrative that failed on another model is written again by the current model, and Pi compacts with that one", async () => {
+		const r = await rig(undefined, { file: template(240 * 60_000), tui: true, native: true, idle: true, start: false });
+		const ctx = r.runner.createContext(), provider = ctx.modelRegistry.complete;
+		const m2 = { ...MODEL, provider: "other", id: `working-${order}` };
+		const writers: string[] = [];
+		ctx.modelRegistry.complete = async (m: Any, req: Any, options: Any) => {
+			writers.push(m.id);
+			return m.id === MODEL.id ? { stopReason: "error", content: [], errorMessage: "429 rate_limit_error", usage: { cost: { total: 0 } } } : provider(m, req, options);
+		};
+		try {
+			const view = r.sm.buildSessionProjection().entries;
+			const p = planContext(view, r.zip.opts(ctx, true, view, 0, true).o)!;
+			expect(r.zip.startBg(p, ctx)).toBe(true);
+			expect((await r.zip.bg.promise)?.llmOk).toBe(false);
+			expect(r.zip.ready(r.sm.getBranch()), "the fallback is ready for the model whose call failed").toHaveLength(1);
+			expect(r.zip.startBg(p, ctx), "and that model does not write the cut again").toBe(false);
+			const failedCalls = writers.length;
+			expect(writers.every((id) => id === MODEL.id)).toBe(true);
+			r.setModel(m2);
+			await r.runner.emit({ type: "model_select", model: m2, previousModel: MODEL, source: "set" } as Any);
+			expect(r.zip.ready(r.sm.getBranch()), "another model's fallback is not ready").toHaveLength(0);
+			const ctx2 = r.runner.createContext();
+			expect(r.zip.startBg(p, ctx2), "the current model writes the cut again").toBe(true);
+			expect((await r.zip.bg.promise)?.llmOk).toBe(true);
+			expect(writers.slice(failedCalls)).toEqual([m2.id]);
+			expect(r.zip.ready(r.sm.getBranch())).toHaveLength(1);
+			await r.prompt();
+			expect(r.compactions).toHaveLength(1);
+			const compaction = r.sm.getBranch().find((e: Any) => e.type === "compaction") as Any;
+			expect(compaction.firstKeptEntryId).toBe(p.firstKeptEntryId);
+			expect(compaction.summary).toContain("- [i1] narrative");
+			expect(compaction.summary).not.toContain("possibly stale");
+		} finally {
+			ctx.modelRegistry.complete = provider;
+			await r.shutdown();
+		}
+	});
+
 	// 0.4.1-0.4.4 (P1): gateway gpt-6.1-sol refuses a request without reasoning (pi-ai sends effort "none" when none is asked for), so
 	// every narrative on it failed (84 calls in 56 minutes on one session with 0.4.1; a skeleton-only summary with 0.4.4)
 	test("a narrative on a reasoning model that refuses effort none is asked again with low effort", async () => {
@@ -1494,7 +1539,7 @@ for (const order of ORDERS) describe(`item 5: a run an extension's message start
 		const dir = mkdtempSync(join(tmpdir(), "pz-driven-once-")), ledger = join(dir, "ledger.jsonl"), saved = process.env.PI_ZIP_LEDGER;
 		process.env.PI_ZIP_LEDGER = ledger;
 		try {
-			const r = await rig(undefined, { file: template(240 * 60_000), tui: true, native: true, idle: true, start: false });
+			const r = await rig(undefined, { file: template(240 * 60_000), persistedFile: join(dir, "session.jsonl"), tui: true, native: true, idle: true, start: false });
 			let begun = 0;
 			const begin = r.zip.beginRun.bind(r.zip);
 			r.zip.beginRun = (...a: Any[]) => (begun++, begin(...a));
@@ -2404,7 +2449,7 @@ for (const order of ORDERS) describe(`round 5 on real Pi: rule A starts the warm
 				expect(readyPlan.firstKeptEntryId).toBe(key);
 				const text = "## Decisions\n" + "summary ".repeat(500);
 				sm.appendCustomEntry("pi-zip/summary", { head: "", key, usd: 0, cut: { firstKeptEntryId: key, text, trigger: "valve", count: kept, prefixTokens: readyPlan.prefixTokens, summaryTokens: Math.ceil(text.length / 4), llmOk: true, llmError: null, costUsd: 0, ms: 0, prepared: true } });
-				const r = await rig(undefined, { file: [sm.getHeader() as Any, ...sm.getEntries()], tui: true, native: true, idle: true, start: false });
+				const r = await rig(undefined, { file: [sm.getHeader() as Any, ...sm.getEntries()], persistedFile: join(dir, "session.jsonl"), tui: true, native: true, idle: true, start: false });
 				await r.prompt();
 				expect(r.compactCalls.n).toBe(1);
 				expect(r.compactions[0]).toMatchObject({ summary: text, firstKeptEntryId: key, details: { via: "native" } });

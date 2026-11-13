@@ -1,4 +1,4 @@
-// Reading the opened session's canonical source (Pi's persisted entries). Read-only: nothing here writes the session.
+// Reading the opened session's canonical entries, whether saved or in memory. Nothing here writes the session.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Any } from "../util.ts";
@@ -9,25 +9,23 @@ const OWN_PREFIX = "pi-zip/";
 
 export interface SessionSource {
 	sessionId: string;
-	file: string;
+	file: string | null; // null: no on-disk session; the derived ledger must remain in RAM
 	header: Any;
 	entries: Any[];
 }
 
 /**
- * The opened session only: its id, file, header and every persisted entry of every branch, in file order. Null when the session has
- * no file on disk yet (a new session before Pi's first flush, `--no-session`): there is nothing persisted to project.
- * Never lists the session directory.
+ * The opened session only: its id, optional on-disk file, header and every canonical entry of every branch, in append order.
+ * A fileless session (--no-session or before the first flush) is still a valid source. Never lists the session directory.
  */
 export function readSource(ctx: Any): SessionSource | null {
 	const sm = ctx?.sessionManager;
 	const file = sm?.getSessionFile?.();
 	const sessionId = sm?.getSessionId?.();
-	if (typeof file !== "string" || !file || typeof sessionId !== "string" || !sessionId) return null;
-	if (!existsSync(file)) return null;
+	if (typeof sessionId !== "string" || !sessionId) return null;
 	const entries = sm.getEntries?.();
 	if (!Array.isArray(entries)) return null;
-	return { sessionId, file, header: sm.getHeader?.() ?? null, entries };
+	return { sessionId, file: typeof file === "string" && file && existsSync(file) ? file : null, header: sm.getHeader?.() ?? null, entries };
 }
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");

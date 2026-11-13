@@ -39,8 +39,10 @@ export class ZipFork extends Zip {
 		return { ...(sg ? { summaryGate: sg } : {}), ...(o.foldDecision ? { foldDecision: o.foldDecision } : {}) };
 	}
 	protected override onSessionStart(ctx: Any) {
-		this.judge.stop("session-changed");
-		const judge = this.judge = new Judge((rec) => this.ledger(rec));
+		this.decisionLog.sessionFile = typeof ctx?.sessionManager?.getSessionFile === "function" ? () => ctx.sessionManager.getSessionFile() : undefined;
+		const previous = this.judge;
+		const judge = this.judge = new Judge((rec) => { if (this.judge === judge) this.ledger(rec); });
+		previous.stop("session-changed");
 		// A call of a replaced judge (an earlier session) settling late must not write into this one.
 		judge.persistStats = (delta) => { if (this.judge === judge) this.pi.appendEntry(JUDGE_CUSTOM, delta); };
 		this.ledgerSid = this.sessionId(ctx); // this session's ledger file, before the first record names it

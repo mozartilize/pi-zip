@@ -1,12 +1,12 @@
 // Session memory: the deterministic ledger of the opened session (src/ledger) and retrieval at new user prompts (src/retrieval).
-// Always on, and free until the session has something hidden: every persisted entry is projected (no model call), but retrieval
+// Always on, and free until the session has something hidden: every canonical entry is projected (no model call), but retrieval
 // runs only when a fold or a compaction left earlier output that the model view no longer shows in full. Nothing is injected before
-// that. Nothing here consults the judge, and nothing here changes folding or compaction. Every failure is logged and skipped.
+// that. Nothing here consults the judge, and nothing here changes folding or compaction. Failures are skipped; disk diagnostics are for saved sessions only.
 // Per prompt: a local search of the prompt's own words (awaited) while the planner call runs; then, in the background, the search with
 // the planner's keywords and the answer call, delivered by a later request or zip_recall. Findings a run ended before showing go to
 // the next prompt when it is related.
 import { randomUUID } from "node:crypto";
-import { Ledger, type LedgerCounts } from "./ledger/projector.ts";
+import { dbPathFor, Ledger, type LedgerCounts } from "./ledger/projector.ts";
 import { readSource, visibleText } from "./ledger/source.ts";
 import { sqliteAvailable } from "./ledger/db.ts";
 import { ageOf, type CallInfo, memoryTraceEnabled, requestText, RetrievalConversation, RECENT_CHARS, RELEVANCE_POLICY } from "./retrieval/assistant.ts";
@@ -110,7 +110,7 @@ export class Memory {
 	}
 
 	/**
-	 * Bring the ledger up to the session's persisted entries (open + reconcile the first time, append after). Fail open: null.
+	 * Bring the ledger up to the session's canonical entries (open + reconcile the first time, append after). Fail open: null.
 	 * A first open projects the history in batches across ticks (BACKFILL_ENTRIES per transaction), so opening a long session does
 	 * not freeze Pi; retrieval skips until the ledger has caught up with its source.
 	 */
@@ -125,11 +125,13 @@ export class Memory {
 		if (!sqliteAvailable() || this.failures >= MAX_FAILURES) return null;
 		try {
 			const src = readSource(ctx);
-			if (!src || !src.entries.length) return this.ledger; // nothing persisted yet: the first persisted entry starts the ledger
-			if (src.sessionId !== this.sid) {
-				this.release();
+			if (!src) return null;
+			if (src.sessionId !== this.sid || (this.ledger && this.ledger.path !== dbPathFor(src.file, src.sessionId))) {
+				this.release(); // storage can change without a new session id when Pi first saves it
 				this.sid = src.sessionId;
+				this.configLogged = false;
 			}
+			if (!src.entries.length && !this.ledger) return null;
 			if (!this.ledger) {
 				this.state = "indexing";
 				const led = Ledger.open(src);
@@ -152,6 +154,7 @@ export class Memory {
 				this.configLogged = true;
 				this.log({
 					type: "memory_config", why,
+					storage: src.file === null ? "memory" : "disk",
 					modelRef: process.env.PI_ZIP_JUDGE_MODEL ?? "(cheapest 32K model of the current provider)",
 					timeoutMs: retrievalTimeoutMs(), minHits: retrievalMinHits(), trace: memoryTraceEnabled(),
 					limits: DEFAULT_LIMITS, packet: PACKET_LIMITS, backfillBatch: BACKFILL_ENTRIES,
@@ -179,6 +182,10 @@ export class Memory {
 				if (!src || src.sessionId !== sid) {
 					this.release();
 					this.state = "idle";
+					return;
+				}
+				if (led.path !== dbPathFor(src.file, src.sessionId)) {
+					this.ensure(ctx, `${why}_storage`);
 					return;
 				}
 				projected += led.catchUp({ ...src, entries: src.entries.slice(0, Math.min(src.entries.length, led.projectedCount + BACKFILL_ENTRIES)) });
@@ -241,7 +248,7 @@ export class Memory {
 	private live(job: RetrievalJob) { return !job.controller.signal.aborted && (this.job === job || this.carryJob === job); }
 
 	private async prepare(ctx: Any, e: Any, job: RetrievalJob) {
-		const t0 = Date.now();
+		const t0 = Date.now(), generation = this.gen;
 		const requestId = job.requestId;
 		const signal = AbortSignal.any([job.controller.signal, ...(ctx?.signal ? [ctx.signal] : [])]);
 		const conv = new RetrievalConversation(ctx, signal);
@@ -252,9 +259,8 @@ export class Memory {
 		const latency: Record<string, number> = {};
 		let background = false;
 		try {
-			// nothing can be indexed without a persisted session (an in-memory one, or a new one before Pi's first flush): no call
 			const src0 = readSource(ctx);
-			if (!src0 || !src0.entries.length) return void (rec.skip = "no persisted session");
+			if (!src0 || !src0.entries.length) return void (rec.skip = "no session entries");
 			const scope = scopeOf(ctx);
 			const hidden = hiddenOutputs(scope);
 			if (!hidden) return void (rec.skip = "nothing hidden yet");
@@ -263,6 +269,7 @@ export class Memory {
 			const led = this.ensure(ctx, "before_agent_start");
 			const src = readSource(ctx);
 			if (!led || !src || !led.current(src)) return void (rec.skip = led ? "ledger behind its session" : `ledger ${this.state}`);
+			if (!this.live(job)) return void (rec.skip = "cancelled");
 			this.stats.prompts++;
 			rec.promptChars = e.prompt.length;
 			const query = queryOf(e.prompt);
@@ -281,20 +288,20 @@ export class Memory {
 			this.note = { sessionId: src.sessionId, requestId, prompt: e.prompt, pending: early?.evidence.length ? pendingNote(early.evidence.length) : "", text: null, found: false, cited: [], delivered: false };
 			background = true;
 			latency.foreground = Date.now() - t0;
-			job.answer = this.background(ctx, e, job, signal, conv, planned, recent, query, early, led, scope, src.sessionId, revision, rec, latency, t0)
-				.catch((err) => { try { this.log({ type: "error", where: "memory/background", requestId, error: errText(err) }); } catch {} });
+			job.answer = this.background(ctx, e, job, signal, conv, planned, recent, query, early, led, scope, src.sessionId, revision, rec, latency, t0, generation)
+				.catch((err) => { try { if (generation === this.gen) this.log({ type: "error", where: "memory/background", requestId, error: errText(err) }); } catch {} });
 		} catch (err) {
 			rec.error = errText(err);
 		} finally {
 			if (!background) {
-				this.logRetrieval(rec, conv, latency, null, t0);
+				this.logRetrieval(rec, conv, latency, null, t0, generation);
 				this.dropCarry("next prompt had no retrieval");
 			}
 		}
 	}
 
 	private async background(ctx: Any, e: Any, job: RetrievalJob, signal: AbortSignal, conv: RetrievalConversation, planned: Promise<Plan | null>, recent: string,
-		query: Query, early: Retrieved | null, led: Ledger, scope: Scope, sessionId: string, revision: string, rec: Record<string, unknown>, latency: Record<string, number>, t0: number) {
+		query: Query, early: Retrieved | null, led: Ledger, scope: Scope, sessionId: string, revision: string, rec: Record<string, unknown>, latency: Record<string, number>, t0: number, generation: number) {
 		const drops: DropStats = { unknownHandle: 0, empty: 0, cap: 0, notFolded: 0, notNeeded: 0 };
 		let own: { text: string; cited: string[] } | null = null, related: (cited: string[]) => boolean = () => false;
 		const stale = () => signal.aborted || !this.live(job) || this.ledger !== led || String(ctx?.sessionManager?.getSessionId?.() ?? "") !== sessionId;
@@ -354,7 +361,7 @@ export class Memory {
 			rec.error = errText(err);
 		} finally {
 			await this.publish(job, sessionId, own, related, rec, stale);
-			this.logRetrieval(rec, conv, latency, drops, t0);
+			this.logRetrieval(rec, conv, latency, drops, t0, generation);
 		}
 	}
 
@@ -408,7 +415,7 @@ export class Memory {
 		this.carryJob = null;
 	}
 
-	private logRetrieval(rec: Record<string, unknown>, conv: RetrievalConversation, latency: Record<string, number>, drops: DropStats | null, t0: number) {
+	private logRetrieval(rec: Record<string, unknown>, conv: RetrievalConversation, latency: Record<string, number>, drops: DropStats | null, t0: number, generation: number) {
 		rec.stage = rec.error ? "error" : rec.skip ? String(rec.skip) : "prepared";
 		rec.decisions = conv.decisions;
 		rec.latency = latency;
@@ -422,7 +429,8 @@ export class Memory {
 			...(c.error ? { error: c.error } : {}), ...(c.reply !== undefined ? { reply: c.reply } : {}),
 		}));
 		for (const c of conv.calls) this.stats.costUsd += c.costUsd;
-		this.log(rec);
+		// A cancelled provider can finish after a switch; never write its old session's text into the new session's log.
+		if (generation === this.gen) this.log(rec);
 	}
 
 	/** The note of the current run, when it still belongs to the open session; read by run.ts on every request of the run. */
@@ -451,6 +459,7 @@ export class Memory {
 				signal?.addEventListener("abort", () => resolve(), { once: true });
 			})]);
 		}
+		if (this.job !== job) return null;
 		const n = this.current(ctx);
 		const text = n?.text ?? null;
 		this.log({ type: "memory_wait", requestId: job.requestId, ms: Date.now() - t0, ready: text !== null, found: !!n?.found });
@@ -589,7 +598,7 @@ export class Memory {
 		let c: LedgerCounts | null = null;
 		if (this.ledger) c = attempt(() => this.ledger!.counts(src?.entries.length ?? 0), null);
 		const cov = c && c.rawChars ? ` coverage=${((100 * c.indexedChars) / c.rawChars).toFixed(1)}% truncated_blocks=${c.truncatedBlocks}` : "";
-		return `ledger: session=${sid} status=${this.state}` +
+		return `ledger: session=${sid} status=${this.state} storage=${src?.file ? "disk" : "memory"}` +
 			(c ? ` source_entries=${c.sourceEntries} indexed_entries=${c.indexedEntries} fts_docs=${c.ftsDocs} segments=${c.segments} nodes=${c.nodes} edges=${c.edges}${cov}` : "") +
 
 			` retrieval: prompts=${this.stats.prompts} calls=${this.stats.calls} injected=${this.stats.injected} (in ${this.stats.reinjected} later requests) cost=$${this.stats.costUsd.toFixed(4)}` +

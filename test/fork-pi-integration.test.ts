@@ -8,7 +8,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collapseSystemMessages, getCurrentSystemMessage, normalizeContext, resolveTranscript } from "@earendil-works/pi-ai";
 import { buildBlocks, calibrate, collapseSystem, editAllowed, UNIT, wireTokensOf } from "../src/plan.ts";
@@ -84,6 +84,7 @@ const shiftedFile = (agoMs: number, prose: number, early?: (sm: Any) => void) =>
 
 interface RigOpts {
 	file?: Any[]; // start from these session file entries (same entry ids in every rig built from them)
+	persistedFile?: string; // disk-log assertions need a genuinely saved session, not an ephemeral manager
 	tui?: boolean; // an interactive session (settle prepares, the away timer runs)
 	native?: boolean; // ctx.compact is Pi's compaction path (prepareCompaction, session_before_compact, appendCompaction)
 	idle?: boolean; // ctx.isIdle() while no run is active (default true)
@@ -100,8 +101,12 @@ interface RigOpts {
 }
 
 async function rig(setup: (sm: SessionManager) => void = populate, opts: RigOpts = {}) {
-	const sm = opts.file ? SessionManager.inMemory(CWD, undefined, structuredClone(opts.file)) : SessionManager.inMemory(CWD); // the manager appends to the array it is given
+	let sm = opts.file ? SessionManager.inMemory(CWD, undefined, structuredClone(opts.file)) : SessionManager.inMemory(CWD); // the manager appends to the array it is given
 	if (!opts.file) setup(sm);
+	if (opts.persistedFile) {
+		writeFileSync(opts.persistedFile, [sm.getHeader(), ...sm.getEntries()].map((e) => JSON.stringify(e)).join("\n") + "\n");
+		sm = SessionManager.open(opts.persistedFile, dirname(opts.persistedFile));
+	}
 	// the real loader, from the real entry file: exactly how `pi -e` loads the extension
 	const bus = createEventBus();
 	const source = process.env.PI_ZIP_TEST_SRC ?? fileURLToPath(new URL("../src", import.meta.url));
@@ -755,7 +760,7 @@ for (const order of ORDERS) describe(`real Pi: a summary prepared while the user
 		process.env.PI_ZIP_COLD_CAP = "40000";
 		try {
 			// template(240 min) is ~90K calibrated real tokens; on a 200K window room is 175,424 and pressure starts at ~140,339.
-			const r = await rig(undefined, { file: template(240 * 60_000), tui: true, native: true, idle: true, start: false, model: { ...MODEL, contextWindow: 200_000 } });
+			const r = await rig(undefined, { file: template(240 * 60_000), persistedFile: join(dir, "session.jsonl"), tui: true, native: true, idle: true, start: false, model: { ...MODEL, contextWindow: 200_000 } });
 			await r.prompt("next request");
 			sendPrompt(r.sm, "next request");
 			const req = await r.request();

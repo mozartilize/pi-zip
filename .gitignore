@@ -1,5 +1,9 @@
 node_modules/
+# Offline semantic-probe scratch: private session text, vectors, labels, venv
+.local-probe/
+bench/semantic-probe/__pycache__/
 *.log
+!bench/artifacts/**/*.log
 .DS_Store
 proofs/.lake/
 proofs/audit/

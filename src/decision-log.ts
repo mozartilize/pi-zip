@@ -8,8 +8,14 @@ const LEDGER_MAX = 8 << 20;
 
 export class DecisionLog {
 	sid = "";
+	/** Fileless sessions must not leak history through diagnostics, even to an explicitly configured log file. */
+	sessionFile?: () => unknown;
 	private ready = "";
-	enabled() { return process.env.PI_ZIP_LEDGER !== "off" && process.env.PI_ZIP_LEDGER !== "0"; }
+	enabled() {
+		const file = this.sessionFile ? attempt(this.sessionFile, undefined) : undefined;
+		return (!this.sessionFile || (typeof file === "string" && !!file))
+			&& process.env.PI_ZIP_LEDGER !== "off" && process.env.PI_ZIP_LEDGER !== "0";
+	}
 	private path() {
 		if (process.env.PI_ZIP_LEDGER) return process.env.PI_ZIP_LEDGER;
 		const sid = (this.sid || process.env.PI_SESSION_ID || `pid-${process.pid}`).replace(/[^\w.-]/g, "_");
@@ -25,7 +31,7 @@ export class DecisionLog {
 	}
 	rotate() {
 		// A named file belongs to the caller. Only the default session log is capped.
-		if (process.env.PI_ZIP_LEDGER) return;
+		if (!this.enabled() || process.env.PI_ZIP_LEDGER) return;
 		const path = this.path();
 		attempt(() => { if (statSync(path).size > LEDGER_MAX) renameSync(path, `${path}.1`); }, undefined);
 	}
