@@ -645,7 +645,7 @@ export class Zip implements ZipControl {
 		this.liveCtx = ctx;
 		const runs = this.runStarts;
 		const s = await this.readStart(ctx, true);
-		const ready = readyOf(this.branch(ctx), this.mine).length > 0;
+		const ready = this.readyArts(this.branch(ctx)).length > 0;
 		if (s.clk.cold && this.bg && !ready) s.note = { native: "summary not finished when the prompt came" };
 		if (ready) await this.compactReady(ctx, e, s, "input");
 		s.head = headOf(this.branch(ctx));
@@ -768,7 +768,7 @@ export class Zip implements ZipControl {
 			if (moved) this.ledger({ type: "start_dropped", reason: `${moved} changed after the idle door`, native: true });
 			else [s.nat, s.note] = [door.nat, door.note];
 		}
-		this.readyAtStart = new Set(readyOf(branch, this.mine).map((a) => a.key));
+		this.readyAtStart = new Set(this.readyArts(branch).map((a) => a.key));
 		if (!this.prevKey) ({ key: this.prevKey, total: this.prevTotal } = lastPrompt(branch)); // fresh process: the session's newest response
 		const { cold, reason, ttl, pWarm: p, src, gapS, pause } = s.clk;
 		this.cold = cold;
@@ -788,7 +788,7 @@ export class Zip implements ZipControl {
 		this.nativeRun = s.nat;
 		this.foreignRun = s.foreign;
 		this.nativeNote = s.note;
-		const ready = readyOf(branch, this.mine).length > 0;
+		const ready = this.readyArts(branch).length > 0;
 		if (!viaPrompt && (ready || this.bg)) this.nativeNote = { native: "run started by an extension's message: draft path (compact() would abort it)" };
 		else if (!carried && ready) this.nativeNote = { native: "no idle input before this prompt's run" };
 	}
@@ -873,7 +873,7 @@ export class Zip implements ZipControl {
 		for (const n of d.notes) this.ledger(n);
 		if (d.kind === "b2b") return skip("a warm return right after an edited request makes no edit (b2b)");
 		const { o, cal, p } = d;
-		const art = p && p.cutIdx !== null ? readyOf(branch, this.mine).find((a) => a.key === p.firstKeptEntryId) : undefined;
+		const art = p && p.cutIdx !== null ? this.readyArts(branch).find((a) => a.key === p.firstKeptEntryId) : undefined;
 		if (!p || !art?.cut) return skip(!p || p.cutIdx === null ? "the summary does not fit this plan: the plan at the prompt has no cut" : this.bg?.key === p.firstKeptEntryId ? "summary not finished when the prompt came" : "the summary does not fit this plan: the plan at the prompt cuts elsewhere");
 		const cut = art.cut;
 		if (p.folds.some((t) => p.blocks.findIndex((b) => b.entryId === t.entryId) < p.cutIdx!)) throw new Error("native fold target must be kept after the cut");
@@ -982,7 +982,7 @@ export class Zip implements ZipControl {
 		this.cancelDoor();
 		if (!idleDoorOn() || !this.ranHere || ctx?.mode !== "tui" || !this.active() || this.inRun || this.idleNat || this.nativeOff || typeof ctx?.compact !== "function") return;
 		try {
-			const branch = this.branch(ctx), t = Date.now(), at = !readyOf(branch, this.mine).length ? null : now ? t : this.doorNext(ctx, branch, t);
+			const branch = this.branch(ctx), t = Date.now(), at = !this.readyArts(branch).length ? null : now ? t : this.doorNext(ctx, branch, t);
 			if (at === null) return;
 			const gen = this.doorGen;
 			this.doorTimer = setTimeout(() => {
@@ -1089,16 +1089,21 @@ export class Zip implements ZipControl {
 
 	/** The summaries a plan of this branch may take: the ready ones, and the call in flight when it reads this branch's projection. */
 	protected avail(branch: Any[]): Avail[] {
-		const out: Avail[] = readyOf(branch, this.mine).map((a) => ({ key: a.key, running: false, summaryTokens: a.cut!.summaryTokens }));
+		const out: Avail[] = this.readyArts(branch).map((a) => ({ key: a.key, running: false, summaryTokens: a.cut!.summaryTokens }));
 		this.extendAvailability(branch, out);
 		const b = this.bg;
 		if (b && !b.aborted && b.head === headOf(branch) && !out.some((a) => a.key === b.key)) out.push({ key: b.key, running: true });
 		return out;
 	}
 
+	/** The READY artifacts for the session's current model (readyOf): another model's failed narrative is not, so this one writes it. */
+	protected readyArts(branch: Any[]): Artifact[] {
+		return readyOf(branch, this.mine, modelKey(this.model) || undefined);
+	}
+
 	/** The ready summaries of this branch, as plans take them (a call still running is not ready: nobody waits for it). */
 	protected ready(branch: Any[]): Avail[] {
-		return readyOf(branch, this.mine).map((a) => ({ key: a.key, running: false, summaryTokens: a.cut!.summaryTokens }));
+		return this.readyArts(branch).map((a) => ({ key: a.key, running: false, summaryTokens: a.cut!.summaryTokens }));
 	}
 
 
@@ -1310,13 +1315,14 @@ export class Zip implements ZipControl {
 
 	/** Each completed call teaches its starting model and books its artifact once, whether it ran at the room or in the background.
 	 *  A failed narrative still yields a summary (the deterministic sections, the previous narrative carried and marked possibly stale):
-	 *  dropping it left a session whose every narrative failed (a cap below the reply, 0.4.0/0.4.1) without any summary, retrying forever. */
+	 *  dropping it left a session whose every narrative failed (a cap below the reply, 0.4.0/0.4.1) without any summary, retrying forever.
+	 *  It records the model whose call wrote it: a fallback is final for that model only (readyOf). */
 	private completed(c: Cut, model: string, head: string, key: string, estimated = 0, prefixReal = c.prefixTokens) {
 		const learned = record(model, { explicit: false, total: 0, call: { ms: c.ms, tokens: Math.max(1, prefixReal) } });
 		if (this.entKey === model) this.ent = learned;
 		const usd = c.llmOk || c.costUsd > 0 ? c.costUsd : estimated;
 		this.stats.summaryUsd += usd;
-		this.record({ head, key, cut: c, usd, ...(c.llmOk || c.costUsd > 0 ? {} : { estimated: true }) });
+		this.record({ head, key, cut: c, usd, model, ...(c.llmOk || c.costUsd > 0 ? {} : { estimated: true }) });
 		this.ledger({ type: "summary_merge_cost", key, predicted_merge_cost: c.predictedMergeCostUsd ?? 0, actual_merge_cost: c.actualMergeCostUsd ?? 0, unit: "USD" });
 	}
 
@@ -1332,7 +1338,7 @@ export class Zip implements ZipControl {
 			}
 			return false;
 		}
-		if (!room && readyOf(branch, this.mine).some((a) => a.key === key)) return false;
+		if (!room && this.readyArts(branch).some((a) => a.key === key)) return false;
 		if (!this.canProduce(head, key, room)) return false;
 		const controller = new AbortController();
 		const prevSum = p.blocks[0]?.kind === "summary" ? p.blocks[0].tokens : 0;
@@ -1434,7 +1440,7 @@ export class Zip implements ZipControl {
 		const rentNext = d.p && pIn >= 0.5 ? this.rent : d.rentNext;
 		let p = d.kind === "plan" ? d.p : null, cut: Cut | null = null, ready = false, waitMs = 0, away = false;
 		if (p && p.cutIdx !== null) {
-			const art = readyOf(branch, this.mine).find((a) => a.key === p!.firstKeptEntryId);
+			const art = this.readyArts(branch).find((a) => a.key === p!.firstKeptEntryId);
 			if (art?.cut) {
 				[cut, ready, away] = [{ ...art.cut, trigger: "valve", prepared: true }, true, this.readyAtStart.has(art.key)];
 				this.ledger({ type: "take", where: "turn_end", key: p.firstKeptEntryId });

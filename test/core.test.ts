@@ -113,6 +113,20 @@ describe("core: plan", () => {
 		expect(unusedOf(used)).toEqual({ n: 1, usd: 0.05 });
 		expect(unusedOf([...branch, { type: "compaction", id: "c2", firstKeptEntryId: "m1", summary: "other", details: { by: "pi-zip" } }]).n).toBe(2);
 	});
+	test("a failed narrative's fallback is ready for the model whose call failed only; without a model, readiness is as before", () => {
+		const rec = (data: Any) => ({ type: "custom", customType: "pi-zip/summary", data });
+		const cut = (k: string, text: string, llmOk: boolean) => ({ firstKeptEntryId: k, text, llmOk, llmError: llmOk ? null : "429" }) as Any;
+		const branch: Any[] = [
+			rec({ head: "", key: "m1", cut: cut("m1", "good", true), usd: 0.1, model: "a/x" }),
+			rec({ head: "", key: "m1", cut: cut("m1", "fallback", false), usd: 0, model: "a/x" }), // newer, for the same cut
+			rec({ head: "", key: "m2", cut: cut("m2", "legacy fallback", false), usd: 0 }), // written before artifacts recorded their model
+			rec({ head: "", key: "m3", cut: cut("m3", "legacy good", true), usd: 0.1 }),
+		];
+		const texts = (model?: string) => readyOf(branch, [], model).map((a) => `${a.key}:${a.cut!.text}`);
+		expect(texts()).toEqual(["m1:fallback", "m2:legacy fallback", "m3:legacy good"]);
+		expect(texts("a/x")).toEqual(["m1:fallback", "m3:legacy good"]); // its own fallback stays final; an unrecorded writer's is not
+		expect(texts("b/y")).toEqual(["m1:good", "m3:legacy good"]); // another model: the older good summary of the cut, never the fallback
+	});
 	test("unused calls retain their own charge when identical summaries are produced on successive heads", () => {
 		const artifact = (head: string, usd: number) => ({ type: "custom", customType: "pi-zip/summary", data: { head, key: "m", cut: { text: "same" }, usd } });
 		const compaction = (id: string, usd: number, by = "pi-zip") => ({ type: "compaction", id, firstKeptEntryId: "m", summary: "same", details: { by }, usage: { cost: { total: usd } } });

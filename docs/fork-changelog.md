@@ -4,6 +4,15 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- A failed narrative's fallback summary is ready only for the model whose call failed. Each `pi-zip/summary` artifact records
+  its model; after a switch to another model (an out-of-quota provider left for a working one), the fallback is no longer
+  taken at the cold return or a model-switch compaction: the current model writes the cut again. Artifacts written before
+  the model was recorded count as another model's.
+- A model-switch compaction no longer asks the previous, larger model for the summary when that model's newest response
+  ended in an error (quota, rate limit, auth): the new model writes it. Format v3 then reads only the newest part of the
+  prefix that fits the new model's window (`fitWindow`); the omitted part's requests stay verbatim in the summary and its
+  outputs stay recallable. The ledger's `summaryDiagnostics.inputOmitted` counts the omitted messages.
+
 - Share upstream summary parsing, formatting, serialization and provider/retry logic with v2/v3. Move runtime extensions to `ZipFork extends Zip`; inherited lifecycle methods and the producer now stay in the base class.
 
 - Rebased the fork onto upstream 0.4.15, isolated fork policy in dedicated modules, restored the upstream summary implementation and removed the fork-v1 emitter. Only v2/v3 are emitted; existing summaries remain readable.

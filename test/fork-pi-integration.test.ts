@@ -493,6 +493,50 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		} finally { await r.shutdown(); }
 	});
 
+	// The usual reason to switch: the larger model ran out of quota. Its summary call would fail too, so the new model writes the cut,
+	// reading the newest part of the prefix its window holds; the summary is a real digest, not the possibly-stale fallback.
+	test("the larger previous model failed: the new model writes the cut from the newest prefix that fits its window", async () => {
+		defaults();
+		const v2 = process.env.PI_ZIP_SUMMARY_V2;
+		delete process.env.PI_ZIP_SUMMARY_V2; // format v3 (the default) trims the narrative input to the window
+		const r = await rig(setup);
+		const ctx = r.runner.createContext(), complete = ctx.modelRegistry.complete;
+		try {
+			let refusedCalls = 0; // the out-of-quota model answers every summary call with a 429
+			ctx.modelRegistry.complete = async (m: Any, req: Any, o: Any) =>
+				m.id === MODEL.id ? (refusedCalls++, { stopReason: "error", content: [], errorMessage: "429 rate_limit_error", usage: { cost: { total: 0 } } }) : complete(m, req, o);
+			await r.request(); await r.zip.bg?.promise;
+			const refusedBefore = refusedCalls;
+			expect(refusedBefore).toBeGreaterThan(0);
+			expect(r.zip.mine.find((a: Any) => a.cut)?.cut.llmOk, "the background summary already failed: a fallback").toBe(false);
+			r.sm.appendMessage({ ...asst([{ type: "text", text: "suffix ".repeat(60_000) }]), usage: undefined });
+			const latest = r.sm.appendMessage(user("latest"));
+			await r.request();
+			const refused = { ...asst([], "error"), errorMessage: "429 rate_limit_error", usage: undefined };
+			await r.runner.emit({ type: "message_end", message: refused } as Any);
+			const small = await switchTo(r, 200_000);
+			const decisions: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+			r.zip.ledger = (rec: Any) => { decisions.push(rec); ledger(rec); };
+			expect(await threshold(r), JSON.stringify(decisions.filter((d) => d.type === "model_switch"))).toBe(false);
+			expect(r.abortsInRun.n).toBe(0);
+			expect(refusedCalls, "the failed model is not asked again").toBe(refusedBefore);
+			expect(r.narrativeModels.map((m: Any) => m.id)).toEqual([small.id]);
+			const prompt = JSON.stringify(r.narrativeCalls[0]);
+			expect(prompt).toContain("oldest messages of this slice did not fit");
+			expect(prompt).toContain("suffix suffix"); // the newest part is read
+			expect(prompt.length / 4, "the narrative request fits the new window").toBeLessThan(200_000);
+			expect(decisions.find((d) => d.type === "model_switch")).toMatchObject({ stage: "rescue-cut", llmOk: true });
+			const comp: Any = r.sm.getBranch().find((e: Any) => e.type === "compaction");
+			expect(comp.firstKeptEntryId).toBe(latest);
+			expect(comp.summary).not.toContain("possibly stale");
+			expect(comp.summary).toContain("switch turn 1"); // the omitted part's requests stay verbatim
+		} finally {
+			if (v2 !== undefined) process.env.PI_ZIP_SUMMARY_V2 = v2;
+			ctx.modelRegistry.complete = complete;
+			await r.shutdown();
+		}
+	});
+
 	test("a running summary is waited for, then compacts its prefix without a second call", async () => {
 		defaults();
 		const r = await rig(setup, { latencyMs: 100 });

@@ -106,7 +106,7 @@ on timer: re-plan on the current branch at that gap; produce only if no call is 
 on session open: rebuild state; arm only a future timer; never start a call
 on Pi's cache-warming decision: observe the touch and re-arm; never answer the decision
 on run start: clear the timer
-on call completion: record pi-zip/summary; a narrative that failed, timed out or was aborted by the provider still makes a READY summary (the fallback); a call pi-zip aborted (replaced, switched off, shutdown) is not READY
+on call completion: record pi-zip/summary (with the model that wrote it); a narrative that failed, timed out or was aborted by the provider still makes a READY summary (the fallback) for that model only; a call pi-zip aborted (replaced, switched off, shutdown) is not READY
 on shutdown: abort the running call and record one estimated unused charge
 
 doors: idle typed prompt (Pi's input event) → ctx.compact() with the ready answer and Pi's before-size
@@ -115,7 +115,7 @@ doors: idle typed prompt (Pi's input event) → ctx.compact() with the ready ans
        first request → folds only, persisted at its first turn_end
 ```
 
-Outside the room, an aborted call must finish before its replacement starts; that handover stays in the background. A call pi-zip aborted, or one that threw, may be retried. A call whose narrative failed has produced its summary (the fallback), and a summary is never produced again for the same valid cut.
+Outside the room, an aborted call must finish before its replacement starts; that handover stays in the background. A call pi-zip aborted, or one that threw, may be retried. A call whose narrative failed has produced its summary (the fallback), and that model never produces the same valid cut again. Another current model does not take the fallback: it writes the cut itself (a fallback whose model was not recorded counts as another model's).
 
 Eligibility also requires an output larger than 500 chars/4 tokens and a placeholder smaller than 90% of it. Recalled outputs stay unfolded. On automatic prefix caches, folds leave the first 8,192 calibrated tokens alone to preserve a cache-survival sample; summaries replace that prefix and are exempt. Folds inside a summary prefix are absorbed by the summary; folds already carried by a request keep their exact placeholders when saved. Structural guards preserve tool-call/result pairs. A failed turn saves folds its request already carried but makes no new edit. No-UI sessions use the same background production, at settle and on session open too; in a process that exits right after settle, a call settle started is aborted at exit and counted once as unused at its estimated input charge.
 

@@ -18,7 +18,8 @@ export const SUMMARY_CUSTOM = "pi-zip/summary"; // a summary call pi-zip made in
  *  branch's newest compaction, "" before any), and what the call cost. Without `cut`, a call that ended without a summary it could
  *  hand over (aborted when it was replaced or pi-zip was switched off, or still running when the process exited): unused, its cost
  *  `estimated` from the input it is billed for, or a call that threw (`error`). A failed narrative is not a lost call: its `cut` is the
- *  fallback summary (cut.llmOk false, cut.llmError why), READY like any other. A summary is READY while its head is the branch's head;
+ *  fallback summary (cut.llmOk false, cut.llmError why), READY for the model whose call failed (`model`) like any other; another
+ *  model writes that cut again (readyOf). A summary is READY while its head is the branch's head;
  *  using it (a compaction with its text) or any other compaction moves the head, so it is never taken twice. */
 export interface Artifact {
 	head: string;
@@ -28,6 +29,7 @@ export interface Artifact {
 	estimated?: boolean;
 	lost?: string;
 	error?: string;
+	model?: string; // modelKey of the model whose call wrote `cut` (absent on artifacts written before it was recorded)
 }
 
 /** Λ for the model a decision is about: its learned class and survival (learn.ts), the cache tier its requests ask for (when known),
@@ -108,11 +110,17 @@ export const artifactsOf = (branch: Any[]): Artifact[] =>
 	branch.filter((e) => e?.type === "custom" && e.customType === SUMMARY_CUSTOM && typeof e.data?.key === "string").map((e) => e.data as Artifact);
 
 /** The READY summaries: produced for the projection the branch builds now (its head), from the branch's entries and `extra` (those
- *  this process produced, written or not yet), one per cut (the newest). */
-export function readyOf(branch: Any[], extra: readonly Artifact[] = []): Artifact[] {
+ *  this process produced, written or not yet), one per cut (the newest). With `model` (the session's current model), a failed
+ *  narrative's fallback is READY only if that model's call failed: another model's, or one whose model was not recorded, is not, so
+ *  the current model writes the cut again (its provider may answer where the other one's did not: quota, auth, outage). */
+export function readyOf(branch: Any[], extra: readonly Artifact[] = [], model?: string): Artifact[] {
 	const head = headOf(branch);
 	const byKey = new Map<string, Artifact>();
-	for (const a of [...artifactsOf(branch), ...extra]) if (a.cut && a.cut.reason !== "request-budget-overflow" && a.head === head) byKey.set(a.key, a);
+	for (const a of [...artifactsOf(branch), ...extra]) {
+		if (!a.cut || a.cut.reason === "request-budget-overflow" || a.head !== head) continue;
+		if (model !== undefined && a.cut.llmOk === false && a.model !== model) continue;
+		byKey.set(a.key, a);
+	}
 	return [...byKey.values()];
 }
 

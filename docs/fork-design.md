@@ -30,6 +30,7 @@ When you switch to a smaller window, pi-zip resolves the pressure with minimal i
 1. **Folds only:** If folds alone fit within 90% of the new window, pi-zip cancels compaction.
    The next request carries the folded view.
 2. **Ready checkpoint:** If a ready summary plus kept turns fits the window, pi-zip compacts only that prefix.
+   A fallback from a failed narrative is ready only for the model whose call failed, so after a switch it is skipped.
 3. **Pending checkpoint:** If a checkpoint is currently running, pi-zip waits for it to finish.
 4. **Immediate summary:** Otherwise, pi-zip summarizes the required cut immediately.
    The previous model reads the narrative when it has a larger window.

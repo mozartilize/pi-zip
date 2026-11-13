@@ -823,10 +823,13 @@ export async function narrative(prefix: Block[], ctx: Any, budgetTokens: number,
 	return { ...r, ms: Date.now() - t0, ...parseNarrativeReply(r.text) };
 }
 
+/** Format v2 is opt-in (PI_ZIP_SUMMARY_V2=1); v3 is the default. */
+export const summaryV2 = (): boolean => process.env.PI_ZIP_SUMMARY_V2 === "1";
+
 /** Emit v3 by default, or v2 with its bounded epoch narrative. The legacy skeleton is used only to preserve v2 call budgeting. */
 export async function buildCut(p: PlanResult, ctx: Any, signal?: AbortSignal): Promise<Cut> {
 	// Only v2 and v3 are emitted. Older summaries remain readable for migration.
-	const format = (p as Any).summaryFormat ?? (process.env.PI_ZIP_SUMMARY_V2 === "1" ? "v2" : "v3");
+	const format = (p as Any).summaryFormat ?? (summaryV2() ? "v2" : "v3");
 	if (format !== "v2") return buildCutV3(p, ctx, signal);
 	const { foldMin, keepLines } = settings();
 	const t0 = performance.now();

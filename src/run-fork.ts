@@ -2,7 +2,7 @@
 import { Zip, errText, waitFor, type NativeRun } from "./run.ts";
 import { type Any, PRODUCT, textOf } from "./util.ts";
 import { lastPrompt, modelKey } from "./cache.ts";
-import { candidateOf, checkEdits, headOf, readyOf, type Avail } from "./core.ts";
+import { candidateOf, checkEdits, headOf, type Avail } from "./core.ts";
 import { buildBlocks, coldTarget, compactionRoom, settings, sizeOf, toolCallIndex, wireTokensOf,
 	type Block, type Cut, type FoldTarget, type PlanOpts, type PlanResult, type RunPlan, type Scale } from "./plan.ts";
 import { formatRequestsLedger, branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall-extended.ts";
@@ -28,6 +28,7 @@ export class ZipFork extends Zip {
 	private overflowFailedKeys = new Set<string>();
 	private rescueIds = new Set<string>();
 	private lastReqModel: Any = null;
+	private lastReqFailed = false; // the newest request's response ended in an error (quota, rate limit, auth, outage)
 	private decisionLog = new DecisionLog();
 	get ledgerSid() { return this.decisionLog.sid; }
 	set ledgerSid(sid: string) { this.decisionLog.sid = sid; }
@@ -93,10 +94,11 @@ export class ZipFork extends Zip {
 		this.runChecked = false;
 	}
 
-	/** The newest request's model when its window is larger: it can still read a prefix the new model cannot. */
+	/** The newest request's model when its window is larger: it can still read a prefix the new model cannot. Not when that request's
+	 *  response failed: a model out of quota or rate limited would fail the summary call too, so the new model writes it. */
 	private summaryModel(ctx: Any): Any {
 		const old = this.lastReqModel;
-		return old && modelKey(old) !== modelKey(ctx.model) && Number(old.contextWindow) > Number(ctx.model?.contextWindow) ? old : ctx.model;
+		return old && !this.lastReqFailed && modelKey(old) !== modelKey(ctx.model) && Number(old.contextWindow) > Number(ctx.model?.contextWindow) ? old : ctx.model;
 	}
 
 
@@ -111,7 +113,7 @@ export class ZipFork extends Zip {
 	 */
 	private async switchCompact(e: Any, ctx: Any): Promise<Any> {
 		return fitModelSwitch(e, ctx, {
-			reserve: this.reserve(ctx), branch: () => this.branch(ctx), ready: () => readyOf(this.branch(ctx), this.mine),
+			reserve: this.reserve(ctx), branch: () => this.branch(ctx), ready: () => this.readyArts(this.branch(ctx)),
 			planFor: (entries, rescue) => {
 				const avail = this.ready(this.branch(ctx)).filter(a => !a.running);
 				const { o, cal } = this.opts(ctx, false, entries, 0, true, undefined, false, avail.map(a => a.key));
@@ -198,7 +200,7 @@ export class ZipFork extends Zip {
 			candidate: (entries, branch) => candidateOf(entries, (cutAt, foldsOnly, ready) => this.opts(ctx, true, entries, 1, false, cutAt, foldsOnly, ready), this.avail(branch), "length").r.p,
 			prepare: (p, branch) => {
 				if (this.bg && (this.bg.head !== headOf(branch) || this.bg.key !== p.firstKeptEntryId)) this.discardBg("replaced");
-				const cut = readyOf(branch, this.mine).find(a => a.key === p.firstKeptEntryId)?.cut;
+				const cut = this.readyArts(branch).find(a => a.key === p.firstKeptEntryId)?.cut;
 				if (!cut && (!this.bg || this.bg.aborted)) this.startBg(p, ctx, true);
 				const bg = this.bg;
 				return { cut, promise: !cut && bg && !bg.aborted && bg.key === p.firstKeptEntryId ? bg.promise : null };
@@ -296,8 +298,12 @@ export class ZipFork extends Zip {
 		return true;
 	}
 	protected override onFoldsCommitted(folds: FoldTarget[]) { for (const t of folds) this.rescueIds.delete(t.entryId); }
-	protected override onRequestModel(model: Any) { this.lastReqModel = model; }
-	protected override onMessageEnd(m: Any) { if (m?.role === "assistant" && m.stopReason !== "error" && m.stopReason !== "aborted") this.judgeReq++; }
+	protected override onRequestModel(model: Any) { this.lastReqModel = model; this.lastReqFailed = false; }
+	protected override onMessageEnd(m: Any) {
+		if (m?.role !== "assistant" || m.stopReason === "aborted") return;
+		this.lastReqFailed = m.stopReason === "error";
+		if (!this.lastReqFailed) this.judgeReq++;
+	}
 	protected override cardExtras() { return this.judge.enabled ? { judge: { ...this.judge.stats } } : {}; }
 	protected override statusExtra(): string {
 		return this.judge.enabled ? `\njudge ${this.judge.stats.calls} calls $${this.judge.stats.costUsd.toFixed(4)} · ${this.judge.stats.unknown} unknown · ${this.judge.stats.errors} errors` : "";

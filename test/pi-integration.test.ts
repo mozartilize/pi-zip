@@ -2516,7 +2516,7 @@ for (const order of ORDERS) describe(`round 5 on real Pi: rule A starts the warm
 			const before = process.env.PI_ZIP_LEDGER;
 			process.env.PI_ZIP_LEDGER = ledger;
 			try {
-				const r = await rig(undefined, { file: template(60_000), tui: true, native: true, idle: true, start: false, latencyMs: 300 });
+				const r = await rig(undefined, { file: template(60_000), persistedFile: join(dirname(ledger), "session.jsonl"), tui: true, native: true, idle: true, start: false, latencyMs: 300 });
 				await r.settle(); // the run ends: rule A starts the warm return's summary now
 				await sleep(400);
 				expect(r.narrativeCalls.length).toBe(1); // 0.3.0: 0 here, then a 300 ms wait at the prompt
@@ -2773,7 +2773,7 @@ describe("no UI (pi -p, json): the requests and the session of three scenarios h
 	// Append-only narrative epochs change summary text and its token counts, not the no-UI scheduling contract. Explicit UTC
 	// labels do too (pre-UTC: 5a371f039325809b7d5d843b53dce731), and so does the fold time in new placeholders ("[folded by pi-zip at
 	// MM-DD HH:MM UTC"; without it: 663118104757653de4ec3ef5172a04bd, checked by disabling the stamp).
-	const NOUI_DIGEST = "35b4253db8fbc44a54ba9cf1f49e31e8"; // R5_PRINT_DIGEST=1 prints it (format v1: a6d5db9f40c2d14fb854912abea45424; pre-epochs: f6d9629b3c18c8a4101cfd5d92bc94b1)
+	const NOUI_DIGEST = "81a9f910a22c8886c88cb88fc15be0c0"; // R5_PRINT_DIGEST=1 prints it (before artifacts recorded their model: 35b4253db8fbc44a54ba9cf1f49e31e8; format v1: a6d5db9f40c2d14fb854912abea45424; pre-epochs: f6d9629b3c18c8a4101cfd5d92bc94b1)
 	const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 	const shifted = (agoMs: number, prose: number) => {
 		const sm = SessionManager.inMemory(CWD);

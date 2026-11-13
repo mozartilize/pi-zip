@@ -3,6 +3,7 @@ import { modelKey } from "./cache.ts";
 import { headOf, checkEdits, type Artifact } from "./core.ts";
 import { compactionRoom, type Cut, type PlanOpts, type PlanResult, type Scale } from "./plan.ts";
 import { foldPlaceholder } from "./fold-policy.ts";
+import { summaryV2 } from "./summary-engine.ts";
 import type { plan } from "./plan-fork.ts";
 import { type Any, PRODUCT, tokensOf } from "./util.ts";
 const errText = (err: unknown) => err instanceof Error ? err.message : String(err);
@@ -97,8 +98,9 @@ export async function fitModelSwitch(e: Any, ctx: Any, host: SwitchHost): Promis
 			const sumModel = host.summaryModel();
 			const call = (model: Any) => Object.create(ctx, { model: { value: model }, signal: { value: e.signal } });
 			let w = await host.roomWait(p, call(sumModel));
-			// The larger model failed (auth, quota): the new one still writes it when the prefix fits its window.
-			if (w && !w.cut.llmOk && w.cut.reason !== "request-budget-overflow" && sumModel !== ctx.model && p.scale.c * p.prefixTokens < room) w = (await host.roomWait(p, call(ctx.model))) ?? w;
+			// The larger model failed (auth, quota): the new one still writes it. Format v3 reads the newest part of the prefix that fits the
+			// new window (fitWindow); format v2 sends the whole prefix, so it retries only when the prefix fits.
+			if (w && !w.cut.llmOk && w.cut.reason !== "request-budget-overflow" && sumModel !== ctx.model && (!summaryV2() || p.scale.c * p.prefixTokens < room)) w = (await host.roomWait(p, call(ctx.model))) ?? w;
 			const overflowed = w?.cut.reason === "request-budget-overflow" || host.overflowed(head, p.firstKeptEntryId!);
 			if (!w || overflowed) {
 				return e.signal?.aborted

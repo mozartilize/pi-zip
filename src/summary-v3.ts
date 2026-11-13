@@ -17,7 +17,7 @@
 //   approved belongs in an open-work item). A quote may name the digest item it is about (`about iN`), which gives its scope.
 // Section order puts the stable system picture first and the open work and current intent last, where a reader looks for what to do.
 import { blockTime, cdAliases, handleFor, RECALL_TOOL } from "./fold-format.ts";
-import type { Block, Cut, PlanResult } from "./plan.ts";
+import { type Block, type Cut, NARRATIVE_CALL_MAX, type PlanResult } from "./plan.ts";
 import { branchRequests, type BranchRequest } from "./recall-extended.ts";
 import { type FileRecall, fileRecallHow } from "./recallfile.ts";
 import { skillReference } from "./skill-reference.ts";
@@ -26,7 +26,7 @@ import {
 	collectExecutions, type EvidenceProposal, evidenceQuotes, formatExecutionRecord, formatRequestExcerpt, type IntentProposal, intentQuotesOf,
 	MIN_EXCERPT_CHARS, parseSummaryV2, recordHandles, resolveIntents, SUMMARY_V2_DISCLAIMER, type V2Intent, type V2Request,
 } from "./summary-v2.ts";
-import { type Any, attempt, clip, envInt, fmtWhen, textOf, tok4 } from "./util.ts";
+import { type Any, attempt, clip, envInt, fmtWhen, textOf, tok4, tokensOf } from "./util.ts";
 
 export const SUMMARY_V3_MARK = "[pi-zip summary · format v3 · state digest · request numbering: raw-branch-v2]";
 
@@ -1006,6 +1006,22 @@ export function labelledMessages(prefix: Block[], numbers: ReadonlyMap<string, n
 		});
 }
 
+/** The newest narrative input messages whose prompt fits the summarising model's window. A model whose window is smaller than the
+ *  prefix (after a switch to a smaller window, when the larger model cannot answer) reads the newest part it can instead of sending a
+ *  request its provider refuses. Each message counts tokensOf x `c` (the session's calibration); the budget keeps a tenth of the
+ *  window as headroom, the reply's cap and `overhead` (estimate tokens of the prompt around the conversation). The kept part never
+ *  starts with a tool result whose call was left out. `omitted`: how many of the oldest messages were left out (0: all fit, or the
+ *  window is unknown). */
+export function fitWindow(msgs: Any[], model: Any, c: number, overhead: number): { msgs: Any[]; omitted: number } {
+	const window = Number(model?.contextWindow);
+	if (!(window > 0)) return { msgs, omitted: 0 };
+	const cap = Math.min(NARRATIVE_CALL_MAX, Number(model.maxTokens) > 0 ? Number(model.maxTokens) : NARRATIVE_CALL_MAX);
+	let left = 0.9 * window - cap - c * overhead, start = msgs.length;
+	while (start > 0 && (left -= c * tokensOf(msgs[start - 1])) >= 0) start--;
+	while (start < msgs.length && msgs[start]?.role === "toolResult") start++;
+	return { msgs: start ? msgs.slice(start) : msgs, omitted: start };
+}
+
 /** The cold summary in format v3 for a planned cut: one narrative call, no tier merges. */
 export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal): Promise<Cut> {
 	const t0 = performance.now();
@@ -1018,12 +1034,16 @@ export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal):
 	let lastAt = 0;
 	for (const b of slice) lastAt = Math.max(lastAt, blockTime(b) ?? 0);
 	const nowWhen = lastAt > 0 ? fmtWhen(lastAt) : undefined;
-	let reply: V3Reply | null = null, error: string | undefined, costUsd = 0, usage: Any;
+	let reply: V3Reply | null = null, error: string | undefined, costUsd = 0, usage: Any, omitted = 0;
 	if (!ctx.model) error = "no current model";
 	else {
 		let conv: string | null = null;
 		try {
-			conv = await serialize(reasoningInput(labelledMessages(slice, numbers)).messages);
+			const fit = fitWindow(reasoningInput(labelledMessages(slice, numbers)).messages, ctx.model, p.scale?.c ?? 1, tok4(v3Prompt("", before.digest, before.intents)));
+			omitted = fit.omitted;
+			conv = await serialize(fit.msgs);
+			// the digest ops keep every item no operation names, so the model only has to know the older part is not shown
+			if (omitted) conv = `[The ${omitted} oldest messages of this slice did not fit this model's window and are not shown. The previous digest and the user requests stay in the summary; keep digest items this part does not contradict.]\n\n${conv}`;
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
 		}
@@ -1070,6 +1090,6 @@ export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal):
 		// requests). Over the room, everything above the minimal form is already dropped and every request stays recallable, so what is
 		// left is the newest request and the headers; the room is then exceeded by the kept part of the view, which no summary size can
 		// fix. Replacing the prefix with this summary still shrinks the view; failing would keep the whole prefix and waste the call.
-		summaryDiagnostics: { ...out.diagnostics, ...(reply ? { opsMalformed: reply.malformed } : {}), ...(out.overflow ? { overRoom: out.overflow } : {}) } as unknown as Record<string, unknown>,
+		summaryDiagnostics: { ...out.diagnostics, ...(reply ? { opsMalformed: reply.malformed } : {}), ...(out.overflow ? { overRoom: out.overflow } : {}), ...(omitted ? { inputOmitted: omitted } : {}) } as unknown as Record<string, unknown>,
 	};
 }

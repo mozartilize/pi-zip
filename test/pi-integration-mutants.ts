@@ -51,7 +51,13 @@ const mutants = [
 		name: "failed-narrative-recorded-lost",
 		pattern: "a narrative that fails",
 		check: "expect(received).toHaveLength(expected)",
-		edit: (source: string) => rep(source, "this.record({ head, key, cut: c, usd, ...(c.llmOk || c.costUsd > 0 ? {} : { estimated: true }) });", "this.record({ head, key, ...(c.llmOk ? { cut: c } : { lost: \"failed\", estimated: c.costUsd === 0 }), usd });"),
+		edit: (source: string) => rep(source, "this.record({ head, key, cut: c, usd, model, ...(c.llmOk || c.costUsd > 0 ? {} : { estimated: true }) });", "this.record({ head, key, model, ...(c.llmOk ? { cut: c } : { lost: \"failed\", estimated: c.costUsd === 0 }), usd });"),
+	},
+	{
+		name: "failed-narrative-final-for-every-model",
+		pattern: "failed on another model",
+		check: "another model's fallback is not ready",
+		edit: (source: string) => rep(source, "return readyOf(branch, this.mine, modelKey(this.model) || undefined);", "return readyOf(branch, this.mine);"),
 	},
 	{
 		name: "failed-narrative-not-handed-over",
