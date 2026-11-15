@@ -1263,6 +1263,7 @@ describe("injection into the run's requests", () => {
 	function zipWith(note: { prompt: string; text: string } | null, contextWindow = 1_000_000) {
 		const prompt = "why did the mutex attempt fail?";
 		const entries = [U("u1", "earlier"), A("a1"), U("u2", prompt)];
+		entries.forEach((e, i) => { for (const m of e.messages) (m as Any).timestamp = 1000 + i; });
 		const { pi } = fakePi();
 		const { ctx } = fakeCtx(entries, { branch: entries.map((e) => e.sourceEntry) });
 		ctx.model = { ...ctx.model, contextWindow };
@@ -1281,8 +1282,8 @@ describe("injection into the run's requests", () => {
 		const sent = structuredClone(out1?.messages ?? first);
 		const note = { prompt, text: "late historical finding" };
 		setNote(note);
-		const later = [...first, { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }] },
-			{ role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "ok" }] }];
+		const later = [...first, { role: "assistant", timestamp: 1003, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }] },
+			{ role: "toolResult", timestamp: 1004, toolCallId: "c1", content: [{ type: "text", text: "ok" }] }];
 		const out2 = await zip.context({ messages: later }, ctx);
 		expect(sent).toEqual(first);
 		expect(out2.messages.slice(0, 5)).toEqual(later); // what the run already sent keeps its place: one cacheable prefix

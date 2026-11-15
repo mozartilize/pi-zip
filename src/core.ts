@@ -185,8 +185,7 @@ export function candidateOf(entries: Any[], opts: (cutAt?: string, foldsOnly?: b
 	const { o, cal } = opts(undefined, foldsOnly, avail.map((a) => a.key));
 	o.readySizes = Object.fromEntries(avail.filter((a) => a.summaryTokens !== undefined).map((a) => [a.key, a.summaryTokens!]));
 	const q = plan(entries, o);
-	// A due speculative refresh must not be hidden by the older READY checkpoint that triggered it.
-	return { r: { o, cal: o.scale ?? cal ?? UNIT, p: o.summaryGate?.reason === "prepare-only" && q?.c ? q.c : q?.a ?? q?.c ?? null } };
+	return { r: { o, cal: o.scale ?? cal ?? UNIT, p: q?.a ?? q?.c ?? null } };
 }
 
 // ---- decide -------------------------------------------------------------------------------------------------------------------

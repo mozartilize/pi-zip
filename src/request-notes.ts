@@ -1,4 +1,7 @@
 // Request-local fork notes. Keep insertion positions stable across requests to preserve the cache prefix.
+// A retrieval note, once sent, is sent again after the same message in every later request of the process: a note that vanished in a
+// later run changed the prefix right after the earlier prompt, and every provider then re-read the rest of the history uncached
+// (an explicit-breakpoint cache back to the system prompt and tools, an automatic prefix cache back to that prompt).
 import { buildBlocks, compactionRoom, sizeOf, wireTokensOf, type Block, type Scale } from "./plan.ts";
 import { handleFor, PH_MARK } from "./placeholder.ts";
 import { resolveHandlesInBranch } from "./recall-extended.ts";
@@ -28,48 +31,60 @@ interface NoteHost {
 	appendHint(handles: string[]): void;
 }
 
+/** A message's identity across requests: folds and summaries rebuild message objects, never their role, timestamp or call id. */
+const msgKey = (m: Any): string | null =>
+	m && typeof m.role === "string" && Number.isFinite(m.timestamp) ? `${m.role}|${m.timestamp}|${m.toolCallId ?? ""}` : null;
+
+/** A retrieval note as first sent: its text and the message it follows, both frozen so later requests repeat it byte for byte. */
+interface StickyNote { anchor: string; prompt: string; kind: "pending" | "final"; text: string; ts: unknown }
+
 export class RequestNotes {
-	private memoryPendingShown = false;
-	private memoryFinalAt: number | null = null;
+	private sticky: StickyNote[] = [];
+	private readonly ours = new WeakSet<object>(); // messages this class adds: never an anchor
 	private lookup: { scope: string; pending: LookupRef[] } = { scope: "\0", pending: [] };
 	private readonly lookupOn = process.env.PI_ZIP_LOOKUP !== "0";
 	constructor(private readonly ledger: (rec: Record<string, unknown>) => void) {}
-	resetMemory() { this.memoryPendingShown = false; this.memoryFinalAt = null; }
 	resetLookup() { this.lookup = { scope: "\0", pending: [] }; }
 	withMemory(messages: Any[], ctx: Any, memory: RequestMemory | null, host: NoteHost): Any[] | null {
-		if (!memory || !host.inRun) return null;
+		if (!host.inRun) return null;
 		try {
-			const note = memory.current(ctx);
-			if (!note) return null;
-			const at = messages.findLastIndex((m: Any) => m?.role === "user" && textOf(m.content) === note.prompt);
-			if (at < 0) return null;
-			const ts = messages[at].timestamp;
-			const msg = (text: string) => ({ role: "user", content: [{ type: "text", text }], timestamp: ts });
-			const ready = note.text !== null && note.text !== undefined;
-			let pending = this.memoryPendingShown, finalAt = this.memoryFinalAt;
-			// findings go at the end of the first request after they are ready (right after the prompt when that is the first request);
-			// "nothing relevant" only closes a pending note that was shown
-			if (finalAt === null && ready && !note.delivered && (pending || note.found !== false)) finalAt = messages.length;
-			if (!pending && finalAt === null && !ready && note.pending) pending = true;
-			if (finalAt !== null && finalAt > messages.length) finalAt = null; // the run's messages were rebuilt: keep what still fits
-			const inserts: Array<[number, Any]> = [];
-			if (pending && note.pending) inserts.push([at + 1, msg(note.pending)]);
-			if (finalAt !== null && note.text) inserts.push([finalAt, msg(note.text)]);
-			if (!inserts.length) return null;
-			const sc = host.scaleOf(ctx);
-			const body = messages.filter((m) => m?.role !== "system").reduce((n: number, m: Any) => n + wireTokensOf(m), 0);
+			const idx = new Map<string, number>();
+			messages.forEach((m, i) => { const k = this.ours.has(m) ? null : msgKey(m); if (k) idx.set(k, i); });
+			const fresh: StickyNote[] = [];
+			const note = memory?.current(ctx) ?? null;
+			const at = note ? messages.findLastIndex((m: Any) => m?.role === "user" && textOf(m.content) === note.prompt) : -1;
+			const promptKey = at >= 0 ? msgKey(messages[at]) : null;
+			if (note && promptKey) {
+				const shown = (kind: StickyNote["kind"]) => this.sticky.some((s) => s.prompt === promptKey && s.kind === kind);
+				const pending = shown("pending"), final = shown("final");
+				const ready = note.text !== null && note.text !== undefined;
+				const ts = messages[at].timestamp;
+				// findings follow the newest message of the first request after they are ready (the prompt when that is the first request);
+				// "nothing relevant" only closes a pending note that was shown
+				if (!final && ready && note.text && !note.delivered && (pending || note.found !== false)) {
+					const last = messages.findLastIndex((m) => !this.ours.has(m) && msgKey(m) !== null);
+					if (last >= at) fresh.push({ anchor: msgKey(messages[last])!, prompt: promptKey, kind: "final", text: note.text, ts });
+				} else if (!pending && !final && !ready && note.pending) fresh.push({ anchor: promptKey, prompt: promptKey, kind: "pending", text: note.pending, ts });
+			}
+			const live = this.sticky.filter((s) => idx.has(s.anchor)); // an anchor a summary cut away takes its note with it
+			if (!live.length && !fresh.length) return null;
+			const wire = (s: StickyNote) => { const m = { role: "user", content: [{ type: "text", text: s.text }], timestamp: s.ts }; this.ours.add(m); return m; };
 			const room = compactionRoom(ctx?.model, host.reserve(ctx));
-			if (room !== null && sizeOf(sc, body + inserts.reduce((n, [, m]) => n + wireTokensOf(m), 0)) > room) return null;
-			const repeat = (pending && this.memoryPendingShown) || (finalAt !== null && this.memoryFinalAt !== null);
-			if (pending && !this.memoryPendingShown) memory.injected(note.pending!.length, at + 1, "pending");
-			if (finalAt !== null && this.memoryFinalAt === null) memory.injected(note.text!.length, finalAt, "final");
-			if (repeat) memory.reinjected();
-			this.memoryPendingShown = pending;
-			this.memoryFinalAt = finalAt;
-			const out = [...messages];
-			// the findings first (finalAt >= at + 1), so inserting the pending note does not shift them; at one index it comes first
-			for (const [i, m] of inserts.reverse()) out.splice(i, 0, m);
-			return out;
+			if (fresh.length && room !== null) {
+				const body = messages.filter((m) => m?.role !== "system").reduce((n: number, m: Any) => n + wireTokensOf(m), 0);
+				const add = [...live, ...fresh].reduce((n, s) => n + wireTokensOf(wire(s)), 0);
+				if (sizeOf(host.scaleOf(ctx), body + add) > room) fresh.length = 0; // a new note waits; notes already sent stay where they were
+			}
+			if (!live.length && !fresh.length) return null;
+			if (live.some((s) => s.prompt === promptKey)) memory?.reinjected();
+			for (const s of fresh) {
+				this.sticky.push(s);
+				memory?.injected(s.text.length, idx.get(s.anchor)! + 1, s.kind);
+			}
+			// after its anchor, notes in the order they were first sent (a pending note before the findings that close it)
+			const after = new Map<number, Any[]>();
+			for (const s of [...live, ...fresh]) { const i = idx.get(s.anchor)!; after.set(i, [...(after.get(i) ?? []), wire(s)]); }
+			return messages.flatMap((m, i) => [m, ...(after.get(i) ?? [])]);
 		} catch (err) {
 			this.ledger({ type: "error", where: "memory_inject", error: err instanceof Error ? err.message : String(err) });
 			return null;
@@ -93,6 +108,7 @@ export class RequestNotes {
 			}
 			if (!cue && !hint) return null;
 			const msg = { role: "user", content: [cue?.text, hint?.text].filter(Boolean).join("\n") };
+			this.ours.add(msg);
 			const sc = host.scaleOf(ctx, entries);
 			const body = messages.filter((m) => m?.role !== "system").reduce((n: number, m: Any) => n + wireTokensOf(m), 0);
 			const room = compactionRoom(ctx?.model, host.reserve(ctx));

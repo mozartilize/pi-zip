@@ -378,6 +378,11 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		await r.runner.emit({ type: "model_select", model, previousModel: MODEL, source: "set" });
 		return model;
 	};
+	// A summary written at the threshold whose turn_end has not come yet: what a switch can find READY (or still running, `wait` false).
+	const atThreshold = async (r: Awaited<ReturnType<typeof rig>>, wait = true) => {
+		process.env.PI_ZIP_SUMMARY_AT = "100000";
+		try { await r.request(); if (wait) await r.zip.bg?.promise; } finally { delete process.env.PI_ZIP_SUMMARY_AT; }
+	};
 	// Run Pi's real pre-next-request threshold check. Only its summarizer/storage shell is replaced by the rig's real runner and manager.
 	const threshold = async (r: Awaited<ReturnType<typeof rig>>) => {
 		let cancelled = false;
@@ -444,8 +449,7 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		defaults();
 		const r = await rig(setup);
 		try {
-			await r.request();
-			await r.zip.bg?.promise;
+			await atThreshold(r);
 			expect(r.narrativeCalls.length).toBe(1);
 			const cut = r.zip.mine.find((a: Any) => a.cut)?.cut;
 			expect(cut).toBeDefined();
@@ -472,16 +476,17 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		const r = await rig(setup);
 		try {
 			await r.request(); await r.zip.bg?.promise;
-			expect(r.narrativeCalls.length).toBe(1);
+			expect(r.zip.mine.length).toBe(0);
+			expect(r.narrativeCalls.length).toBe(0); // below the 1M model's threshold nothing is written ahead of need
 			// ~210K tokens in the previous user turn: no cut outside the two protected turns can fit 200K
 			r.sm.appendMessage({ ...asst([{ type: "text", text: "suffix ".repeat(120_000) }]), usage: undefined });
 			const latest = r.sm.appendMessage(user("latest"));
 			await switchTo(r, 200_000);
 			expect(await threshold(r)).toBe(false);
 			expect(r.abortsInRun.n).toBe(0);
-			expect(r.narrativeCalls.length).toBe(2); // written at the switch
-			expect(r.narrativeModels[1].id).toBe("m"); // the 1M model read the ~410K prefix the 200K model cannot
-			expect(JSON.stringify(r.narrativeCalls[1])).toContain("suffix suffix");
+			expect(r.narrativeCalls.length).toBe(1); // written at the switch
+			expect(r.narrativeModels[0].id).toBe("m"); // the 1M model read the ~410K prefix the 200K model cannot
+			expect(JSON.stringify(r.narrativeCalls[0])).toContain("suffix suffix");
 			const comp = r.sm.getBranch().filter((e: Any) => e.type === "compaction");
 			expect(comp.length).toBe(1);
 			expect(comp[0].firstKeptEntryId).toBe(latest); // the current request itself is kept verbatim
@@ -505,7 +510,7 @@ describe("model-switch checkpoints through Pi hooks", () => {
 			let refusedCalls = 0; // the out-of-quota model answers every summary call with a 429
 			ctx.modelRegistry.complete = async (m: Any, req: Any, o: Any) =>
 				m.id === MODEL.id ? (refusedCalls++, { stopReason: "error", content: [], errorMessage: "429 rate_limit_error", usage: { cost: { total: 0 } } }) : complete(m, req, o);
-			await r.request(); await r.zip.bg?.promise;
+			await atThreshold(r);
 			const refusedBefore = refusedCalls;
 			expect(refusedBefore).toBeGreaterThan(0);
 			expect(r.zip.mine.find((a: Any) => a.cut)?.cut.llmOk, "the background summary already failed: a fallback").toBe(false);
@@ -541,7 +546,7 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		defaults();
 		const r = await rig(setup, { latencyMs: 100 });
 		try {
-			await r.request();
+			await atThreshold(r, false);
 			expect(r.zip.bg).not.toBeNull();
 			const key = r.zip.bg.key;
 			await switchTo(r, 200_000);
@@ -617,7 +622,7 @@ describe("model-switch checkpoints through Pi hooks", () => {
 			expect(await threshold(r)).toBe(true);
 			expect(r.abortsInRun.n).toBe(1);
 			expect(r.projectionMessages()).toEqual(before);
-			expect(r.narrativeCalls.length).toBe(1);
+			expect(r.narrativeCalls.length).toBe(0);
 		} finally { await r.shutdown(); }
 	});
 

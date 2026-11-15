@@ -4,6 +4,12 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- Summaries are no longer written ahead of the application threshold. The separate preparation threshold
+  (`min(0.8 * room, 140,339)`) is removed: a summary call starts only when context after folds reaches
+  `min(0.8 * room, 400,000)`, where it is also applied. On large windows the earlier calls were rarely applied and each
+  refresh read the whole prefix again. A switch to a smaller window writes its summary at the switch unless one is ready or
+  running. The ledger's `summaryGate` no longer has `prepareThreshold`, `prepareEligible`, `checkpoint` or the
+  `prepare-only` reason.
 - A failed narrative's fallback summary is ready only for the model whose call failed. Each `pi-zip/summary` artifact records
   its model; after a switch to another model (an out-of-quota provider left for a working one), the fallback is no longer
   taken at the cold return or a model-switch compaction: the current model writes the cut again. Artifacts written before

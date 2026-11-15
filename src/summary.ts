@@ -5,6 +5,7 @@ import { blockTime, cdDirOf, clipMid, distinctLines, handleFor, keyTexts, outcom
 import { type Block, type Cut, type PlanResult, NARRATIVE_CALL_MAX, NARRATIVE_MAX, settings, toolCallIndex } from "./plan.ts";
 import { type FileRecall, fileRecallHow } from "./recallfile.ts";
 import { type Any, clamp, clip, envInt, fmtWhen, textOf, tok4 } from "./util.ts";
+import { modelRef, reasoningFor } from "./model-pick.ts";
 
 export const SUMMARY_MARK = "[summary of earlier conversation by pi-zip]";
 const POLICY_BLOCK_RE = /violate|terms of service|usage polic|content polic|acceptable use/i;
@@ -571,10 +572,32 @@ const lowEffort = new Set<string>(); // provider/model keys that need an explici
 /** Whether this process has learned that a provider requires explicit reasoning effort. */
 export const needsLowEffort = (model: Any): boolean => lowEffort.has(`${model?.provider ?? ""}/${model?.id ?? ""}`);
 
-/** Shared uncached provider call: bounded output, charged retries, cancellation and effort-refusal recovery. */
+/** PI_ZIP_SUMMARY_MODEL ("provider/id[:level]", as Pi's --model): the model summary calls run on instead of the session's, so a
+ *  quota-billed session model does not pay for them. Null when unset, unavailable, or too small for this prompt: the session model. */
+async function summaryModel(ctx: Any, prompt: string): Promise<{ model: Any; level?: string } | null> {
+	const raw = process.env.PI_ZIP_SUMMARY_MODEL;
+	if (!raw || typeof ctx?.modelRegistry?.getAvailable !== "function") return null;
+	const available: Any[] = await ctx.modelRegistry.getAvailable();
+	const req = modelRef(raw, available);
+	const model = req && available.find((m) => `${m.provider}/${m.id}` === req.ref);
+	if (!model || tok4(prompt + NARRATIVE_SYSTEM) + NARRATIVE_CALL_MAX > Number(model.contextWindow || Infinity)) return null;
+	const level = req.level ? reasoningFor(model, req.level, ctx.modelRegistry) : undefined;
+	return { model, ...(level && level !== "off" ? { level } : {}) };
+}
+
+/** Shared uncached provider call: bounded output, charged retries, cancellation and effort-refusal recovery. A PI_ZIP_SUMMARY_MODEL
+ *  call that fails falls back to the session model. */
 export async function complete(ctx: Any, prompt: string, ownSignal?: AbortSignal, outputCap = NARRATIVE_CALL_MAX): Promise<Narrative> {
+	const pick = await summaryModel(ctx, prompt).catch(() => null);
+	if (!pick) return completeOn(ctx, ctx.model, undefined, prompt, ownSignal, outputCap);
+	const r = await completeOn(ctx, pick.model, pick.level, prompt, ownSignal, outputCap);
+	if (r.ok || (ownSignal ?? ctx.signal)?.aborted || r.error === "narrative aborted") return r;
+	const again = await completeOn(ctx, ctx.model, undefined, prompt, ownSignal, outputCap);
+	return { ...again, ms: r.ms + again.ms, costUsd: r.costUsd + again.costUsd, usage: addUsage(r.usage, again.usage) };
+}
+
+async function completeOn(ctx: Any, model: Any, level: string | undefined, prompt: string, ownSignal: AbortSignal | undefined, outputCap: number): Promise<Narrative> {
 	const t0 = Date.now();
-	const model = ctx.model;
 	if (!model) return { text: null, ok: false, ms: 0, costUsd: 0, error: "no current model" };
 	const cap = Math.min(outputCap, Number(model.maxTokens) > 0 ? Number(model.maxTokens) : outputCap);
 	let lastErr = "", costUsd = 0;
@@ -590,11 +613,11 @@ export async function complete(ctx: Any, prompt: string, ownSignal?: AbortSignal
 			const low = lowEffort.has(key);
 			try {
 				signal.throwIfAborted();
-				const res: Any = await ctx.modelRegistry.complete(
-					model,
-					{ systemPrompt: NARRATIVE_SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
-					{ maxTokens: cap, signal, cacheRetention: "none", sessionId: randomUUID(), ...(low ? { reasoningEffort: "low" } : {}) },
-				);
+				const context = { systemPrompt: NARRATIVE_SYSTEM, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] };
+				const options = { maxTokens: cap, signal, cacheRetention: "none", sessionId: randomUUID() };
+				const res: Any = level && ctx.modelRegistry.streamSimple
+					? await ctx.modelRegistry.streamSimple(model, context, { ...options, reasoning: level }).result()
+					: await ctx.modelRegistry.complete(model, context, { ...options, ...(low ? { reasoningEffort: "low" } : {}) });
 				costUsd += Number(res.usage?.cost?.total) || 0;
 				if (res.usage) usage = addUsage(usage, res.usage);
 				if (res.stopReason === "aborted" || signal.aborted) return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: "narrative aborted" };

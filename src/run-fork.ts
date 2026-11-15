@@ -36,7 +36,7 @@ export class ZipFork extends Zip {
 	private rotateLedger() { this.decisionLog.rotate(); }
 	/** Fork ledger fields of a law record: the summary pressure gate and the fold decision. */
 	protected override lawFields(o: PlanOpts): Record<string, unknown> {
-		const sg = o.summaryGate ? { before: Math.round(o.summaryGate.before), afterFolds: Math.round(o.summaryGate.afterFolds), target: Math.round(o.summaryGate.target), threshold: o.summaryGate.threshold === null ? null : Math.round(o.summaryGate.threshold), prepareThreshold: o.summaryGate.prepareThreshold === null ? null : Math.round(o.summaryGate.prepareThreshold), room: o.summaryGate.room === null ? null : Math.round(o.summaryGate.room), eligible: o.summaryGate.eligible, prepareEligible: o.summaryGate.prepareEligible, reason: o.summaryGate.reason, ...(o.summaryGate.checkpoint ? { checkpoint: o.summaryGate.checkpoint } : {}) } : undefined;
+		const sg = o.summaryGate ? { before: Math.round(o.summaryGate.before), afterFolds: Math.round(o.summaryGate.afterFolds), target: Math.round(o.summaryGate.target), threshold: o.summaryGate.threshold === null ? null : Math.round(o.summaryGate.threshold), room: o.summaryGate.room === null ? null : Math.round(o.summaryGate.room), eligible: o.summaryGate.eligible, reason: o.summaryGate.reason } : undefined;
 		return { ...(sg ? { summaryGate: sg } : {}), ...(o.foldDecision ? { foldDecision: o.foldDecision } : {}) };
 	}
 	protected override onSessionStart(ctx: Any) {
@@ -65,7 +65,6 @@ export class ZipFork extends Zip {
 	}
 	protected override onAgentEnd() {
 		this.judge.stop("run-ended", true);
-		this.notes.resetMemory();
 	}
 	protected override onBeginRun(ctx: Any) {
 		this.stuckNoted = false;

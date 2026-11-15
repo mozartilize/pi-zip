@@ -6,21 +6,16 @@ These rules override the upstream rules in [design.md](design.md).
 
 The fork plans folding with the upstream 40K working target.
 It folds the largest outputs in each protection class until context reaches that target.
-Summary compaction uses two distinct pressure thresholds.
-`PI_ZIP_SUMMARY_AT` overrides both gates when set.
+Summary compaction uses one pressure threshold: `min(0.8 * room, 400,000)` tokens after folds.
+`PI_ZIP_SUMMARY_AT` overrides it when set.
 
-1. **Preparation gate:** `min(0.8 * room, 140,339)`.
-   The background worker starts preparing a checkpoint when context after folds reaches this value.
-   On a 200K window, this value is 140,339 tokens (80% of window).
-2. **Application gate:** `min(0.8 * room, 400,000)`.
-   The active run applies the summary only after context reaches this value.
-   On a 1M window, preparation starts at 140.3K, while application waits until 400K.
-   A 500K model applies at ~380.3K.
-   Models with 200K or 272K windows keep ~140.3K and ~197.9K thresholds.
-
-A new checkpoint starts only when post-checkpoint context reaches the preparation gate again.
-The new cut must also cover at least 35K additional tokens (one-quarter of the threshold).
-A new cut identifier alone does not cause a prefix re-read.
+- The background worker writes a summary only when context after folds reaches the threshold.
+  The active run applies it at the next boundary once it is ready.
+- A 1M window reaches the threshold at 400K, a 500K window at ~380.3K.
+  Models with 200K or 272K windows reach it at ~140.3K and ~197.9K.
+- Below the threshold no summary call is made.
+  A summary written there would not be applied, and a later one for a deeper cut reads the whole prefix again.
+  On a quota-billed or expensive session model those calls only spend quota.
 
 ## Model switches and rescue compaction
 
@@ -29,9 +24,9 @@ When you switch to a smaller window, pi-zip resolves the pressure with minimal i
 
 1. **Folds only:** If folds alone fit within 90% of the new window, pi-zip cancels compaction.
    The next request carries the folded view.
-2. **Ready checkpoint:** If a ready summary plus kept turns fits the window, pi-zip compacts only that prefix.
+2. **Ready summary:** If a summary written at the threshold is ready and, with the kept turns, fits the window, pi-zip compacts only that prefix.
    A fallback from a failed narrative is ready only for the model whose call failed, so after a switch it is skipped.
-3. **Pending checkpoint:** If a checkpoint is currently running, pi-zip waits for it to finish.
+3. **Running summary:** If a summary call is currently running, pi-zip waits for it to finish.
 4. **Immediate summary:** Otherwise, pi-zip summarizes the required cut immediately.
    The previous model reads the narrative when it has a larger window.
    If that call fails and the prefix fits, the new model reads the narrative.

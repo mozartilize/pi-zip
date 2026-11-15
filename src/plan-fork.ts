@@ -5,7 +5,7 @@ import { ACTIVE_INPUT_TOKENS, estimateMergeWork, type MergeWork } from "./summar
 import { classifyRecoverability, type Recover } from "./read-policy.ts";
 import { handleFor, shortArgs } from "./fold-format.ts";
 import { callOf, earlyCold, foldCandidates, foldPlaceholder, type Call } from "./fold-policy.ts";
-import { recordSummaryPressure, summaryPrepareThreshold, type SummaryGate } from "./summary-pressure.ts";
+import { recordSummaryPressure, type SummaryGate } from "./summary-pressure.ts";
 import { lawPrices } from "./learn.ts";
 import {
 	buildBlocks, coldTarget, compactionRoom, contentKeyOf, countUserTurns, G0, guardTerms, isCutBlock, lawTerms, NARRATIVE_MAX, openStarter,
@@ -61,7 +61,7 @@ const PROTECT_USER_TURNS = 2; // as plan.ts
 const SUMMARY_FLOOR = 1000; // as plan.ts
 const SUMMARY_CAP = 8000; // as plan.ts
 const SUMMARY_RATIO = 0.1; // as plan.ts
-export { DEFAULT_SUMMARY_WINDOW, SUMMARY_PRESSURE_CAP, summaryThreshold, summaryPrepareThreshold } from "./summary-pressure.ts";
+export { summaryThreshold } from "./summary-pressure.ts";
 export type { Call };
 
 /** The planner: one plan, whatever the cache is believed to be. Below the working view W (the cold target) it plans nothing. Above
@@ -186,16 +186,15 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 	const prevSum = blocks[0]?.kind === "summary" ? blocks[0].tokens : 0;
 	// The skeleton can leave as little as 300 narrative tokens. Reserve merges at that smallest possible epoch budget.
 	recordPressure(ctxAfterFolds);
-	const canApplySummary = o.summaryGate!.eligible;
-	const canPrepareSummary = o.summaryGate!.prepareEligible;
-	const mergeWork: MergeWork = prevSum && !o.foldsOnly && canPrepareSummary && ctxAfterFolds > coldCap
+	const canSummarise = o.summaryGate!.eligible;
+	const mergeWork: MergeWork = prevSum && !o.foldsOnly && canSummarise && ctxAfterFolds > coldCap
 		? estimateMergeWork(String(blocks[0].msg.summary ?? ""), 300, c, o.model)
 		: { inputTokens: 0, outputTokens: 0, merges: 0 };
 	const mergeCall = law.pr.w * mergeWork.inputTokens + law.pr.out * mergeWork.outputTokens;
 	const activeInput = prevSum ? c * (ACTIVE_INPUT_TOKENS + 128) : 0;
 	const atRoom = room !== null && real(ctxAfterFolds) >= room;
 	const atRoomUnedited = room !== null && real(ctxEst) >= room;
-	const sumTrigger: "cold" | "valve" | null = !o.foldsOnly && canPrepareSummary && ctxAfterFolds > coldCap ? trig : null;
+	const sumTrigger: "cold" | "valve" | null = !o.foldsOnly && canSummarise && ctxAfterFolds > coldCap ? trig : null;
 	const minCut = blocks[0].kind === "summary" ? 2 : 1; // never re-summarise a prefix that is only the previous summary
 	const pre: number[] = [];
 	const S = (x: number) => Math.max(clamp(SUMMARY_RATIO * c * x, SUMMARY_FLOOR, SUMMARY_CAP), c * prevSum) / c; // the next summary carries the previous one forward
@@ -226,21 +225,8 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 	});
 	const bound = paying ?? cuts[first], ready = new Set(o.ready ?? []);
 	const readySize = (k: number) => o.readySizes?.[blocks[k].entryId!] ?? S(pre[k]);
-	const checkpoint = cuts.filter((k) => ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k)).pop();
-	const have = (!o.application || canApplySummary)
-		? cuts.filter((k) => k <= bound && ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k)).pop()
-		: undefined;
-	// A speculative checkpoint does not shorten the live prefix. Re-reading it for a new cut ID alone wastes a full summary call.
-	// Refresh only near the preparation limit, with at least a quarter-threshold of newly covered real tokens (35K by default).
-	const prep = summaryPrepareThreshold(room);
-	const refresh = canApplySummary || checkpoint === undefined || (paying !== undefined
-		&& real(ctxAfterFolds - pre[checkpoint] + readySize(checkpoint)) >= prep
-		&& c * (pre[paying] - pre[checkpoint]) >= prep / 4);
-	if (!canApplySummary && checkpoint !== undefined) o.summaryGate!.checkpoint = {
-		key: blocks[checkpoint].entryId!, after: Math.round(real(ctxAfterFolds - pre[checkpoint] + readySize(checkpoint))),
-		advance: Math.round(paying === undefined ? 0 : c * (pre[paying] - pre[checkpoint])), refresh,
-	};
-	return finish({ f, c: paying === undefined || !refresh ? null : result(paying), a: have === undefined ? null : result(have, readySize(have)) }, true);
+	const have = cuts.filter((k) => k <= bound && ready.has(blocks[k].entryId!) && pre[k] >= 2 * readySize(k)).pop();
+	return finish({ f, c: paying === undefined ? null : result(paying), a: have === undefined ? null : result(have, readySize(have)) }, true);
 }
 
 /** Select from the planner's tuple: production uses the plain law; application uses G_{1/10} and takes only READY summaries. */

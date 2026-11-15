@@ -88,10 +88,12 @@ If minimal representations still exceed room, the cut fails with `request-budget
 ## Folding and recovery policy
 
 - The working target remains 40K tokens.
-- Summary preparation starts at `min(0.8 * room, 140,339.2)`.
-- Summary application starts at `min(0.8 * room, 400,000)`.
-- `PI_ZIP_SUMMARY_AT` overrides both thresholds.
-- When switching to a smaller window, pi-zip tries folds, then checkpoints, then an immediate cut.
+- A summary is written and applied from `min(0.8 * room, 400,000)` tokens on. Below that no summary call is made.
+- `PI_ZIP_SUMMARY_AT` overrides this threshold.
+- `PI_ZIP_SUMMARY_MODEL=provider/id[:level]` (e.g. `github-copilot/gpt-6-luna:high`) runs every summary call on that model instead of
+  the session's, so a quota-billed session model does not pay for them. A model that is unavailable or whose window cannot hold the
+  prompt is skipped; a call on it that fails is retried once on the session model.
+- When switching to a smaller window, pi-zip tries folds, then a summary that is ready or running, then an immediate cut.
   If the current request cannot fit, pi-zip stops the run without deleting history.
 - Placeholders include a UTC timestamp of the newest message in their planned view.
 - Directory paths in commands use stable aliases.
@@ -174,6 +176,9 @@ Key memory properties:
   `memory_retrieval.relevancePolicy` records `dependency-v2`; `contextChars` records the snapshot size. Decisions still record each item's need and reason.
 - **Background delivery:** An initial pending note alerts the model that retrieval is running.
   Findings append to the next message once ready, or return immediately via `zip_recall({})`.
+  A note, once sent, follows the same message in every later request of the process, so the cached prefix stays byte-identical
+  across runs on every provider. It leaves with its anchor message when a summary cuts that message; a restarted process sends
+  earlier notes no more (one uncached request).
 
 Configuration:
 - `PI_ZIP_JUDGE_MODEL`: Model used for memory planner and answer calls.

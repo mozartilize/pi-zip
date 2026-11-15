@@ -1,7 +1,7 @@
 // Fork planner suite: upstream's test/plan.test.ts run against src/plan-fork.ts, plus fork-only cases.
 import { afterEach, describe, expect, test } from "bun:test";
 import { applyPlanToMessages, buildBlocks, compactionRoom, contentKeyOf, settings, type Cut, type FoldTarget, type PlanOpts, type RunPlan } from "../src/plan.ts";
-import { plan, planContext, selectPlan, SUMMARY_PRESSURE_CAP, summaryPrepareThreshold, summaryThreshold } from "../src/plan-fork.ts";
+import { plan, planContext, selectPlan, summaryThreshold } from "../src/plan-fork.ts";
 import { candidateOf, decideEdits, decideTurnEnd } from "../src/core.ts";
 import { lawPrices } from "../src/learn.ts";
 import { A, AX, flat, longTurn, R, U, type Any } from "./helpers.ts";
@@ -239,14 +239,11 @@ describe("summary pressure gate and tuning diagnostics", () => {
 		if (saved.at === undefined) delete process.env.PI_ZIP_SUMMARY_AT; else process.env.PI_ZIP_SUMMARY_AT = saved.at;
 	});
 
-	test("application threshold caps at 400K while preparation keeps its 200K-window cap, with PI_ZIP_SUMMARY_AT override", () => {
+	test("summary threshold is 80% of room capped at 400K, with PI_ZIP_SUMMARY_AT override", () => {
 		delete process.env.PI_ZIP_SUMMARY_AT;
 		const room = compactionRoom({ contextWindow: 100_000 }, 16_384)!;
 		expect(room).toBe(75_424);
 		expect(summaryThreshold(room)).toBeCloseTo(60_339.2, 6);
-		expect(summaryPrepareThreshold(room)).toBeCloseTo(60_339.2, 6);
-		// Application scales with room up to 400K; preparation still caps at 200K's 140,339.2.
-		expect(SUMMARY_PRESSURE_CAP).toBeCloseTo(140_339.2, 6);
 		expect(summaryThreshold(compactionRoom({ contextWindow: 200_000 }, 16_384))).toBeCloseTo(140_339.2, 6);
 		expect(summaryThreshold(compactionRoom({ contextWindow: 272_000 }, 16_384))).toBeCloseTo(197_939.2, 6);
 		expect(summaryThreshold(compactionRoom({ contextWindow: 500_000 }, 16_384))).toBeCloseTo(380_339.2, 6);
@@ -254,24 +251,18 @@ describe("summary pressure gate and tuning diagnostics", () => {
 		expect(summaryThreshold(499_999)).toBeCloseTo(399_999.2, 6);
 		expect(summaryThreshold(500_000)).toBe(400_000);
 		expect(summaryThreshold(500_001)).toBe(400_000);
-		expect(summaryPrepareThreshold(compactionRoom({ contextWindow: 200_000 }, 16_384))).toBeCloseTo(140_339.2, 6);
-		expect(summaryPrepareThreshold(compactionRoom({ contextWindow: 272_000 }, 16_384))).toBeCloseTo(140_339.2, 6);
-		expect(summaryPrepareThreshold(compactionRoom({ contextWindow: 1_000_000 }, 16_384))).toBeCloseTo(140_339.2, 6);
 		expect(summaryThreshold(null)).toBe(Infinity);
-		expect(summaryPrepareThreshold(null)).toBe(Infinity);
 		process.env.PI_ZIP_SUMMARY_AT = "50000";
 		expect(summaryThreshold(room)).toBe(50_000);
-		expect(summaryPrepareThreshold(room)).toBe(50_000);
 		process.env.PI_ZIP_SUMMARY_AT = "600000";
 		expect(summaryThreshold(975_424)).toBe(600_000); // explicit override is not capped
-		expect(summaryPrepareThreshold(975_424)).toBe(600_000);
 		expect(summaryThreshold(null)).toBe(600_000);
 	});
 
-	test("1M -> 200K/272K mid-run model switch: 1M prepares background summary at 140.3K without applying it; switching to 200K/272K compacts only the prepared prefix and keeps unsummarised later turns", () => {
+	test("1M -> 200K/272K mid-run model switch: 1M below 400K neither writes nor applies a summary; switching to 200K/272K compacts only a READY prefix and keeps unsummarised later turns", () => {
 		delete process.env.PI_ZIP_COLD_CAP;
 		delete process.env.PI_ZIP_SUMMARY_AT;
-		// While on 1M at ~150K tokens (u1..u4): above prepareThreshold (140.3K) but well below 1M's applyThreshold (780.3K).
+		// While on 1M at ~150K tokens (u1..u4): above a 200K window's threshold (140.3K) but well below 1M's (400K).
 		const at150K = [
 			U("u1", "old1"), AX("x1", 300_000),
 			U("u2", "old2"), AX("x2", 300_000),
@@ -279,12 +270,12 @@ describe("summary pressure gate and tuning diagnostics", () => {
 		];
 		const on1M: PlanOpts = { cwd: ".", promptPending: false, coldCap: 40_000, model: { contextWindow: 1_000_000 }, law: at(0, 2_500) };
 		const q1M = plan(at150K, { ...on1M, application: true })!;
-		// 1. On 1M, background preparation produces c="u3", but application (a / selectPlan) is withheld so 1M keeps full context.
-		expect(q1M.c?.firstKeptEntryId).toBe("u3");
+		// 1. On 1M, no summary is wanted (c) or applied (a / selectPlan): 1M keeps full context and spends no call.
+		expect(q1M.c).toBeNull();
 		expect(q1M.a).toBeNull();
 		expect(selectPlan(q1M, { ...on1M, application: true })).toBeNull();
 		expect(planContext(at150K, on1M)).toBeNull();
-		expect(on1M.summaryGate).toMatchObject({ eligible: false, prepareEligible: true, reason: "prepare-only", prepareThreshold: SUMMARY_PRESSURE_CAP });
+		expect(on1M.summaryGate).toMatchObject({ eligible: false, reason: "below-pressure", threshold: 400_000 });
 
 		// 2. Session grows further on 1M with new unsummarised turns u4..u6 (~80K more tokens => ~230K total), while only u3's summary is READY.
 		// Even with u3 READY in memory, staying on 1M at 230K still does NOT apply the summary (< 400K).
@@ -296,7 +287,8 @@ describe("summary pressure gate and tuning diagnostics", () => {
 		];
 		const still1M: PlanOpts = { cwd: ".", promptPending: false, coldCap: 40_000, model: { contextWindow: 1_000_000 }, ready: ["u3"], readySizes: { u3: 4_000 }, application: true, law: at(0, 2_500) };
 		expect(planContext(grown, still1M)).toBeNull();
-		expect(still1M.summaryGate).toMatchObject({ eligible: false, prepareEligible: true, reason: "prepare-only" });
+		expect(plan(grown, still1M)!.c).toBeNull(); // and no deeper cut is written for the grown prefix
+		expect(still1M.summaryGate).toMatchObject({ eligible: false, reason: "below-pressure" });
 
 		// 3. User switches model mid-run to 272K (threshold 197.9K) or 200K (threshold 140.3K).
 		// Now grown (~230K) >= applyThreshold(272K/200K): planner immediately applies the already-ready summary at u3 (0ms wait),
@@ -308,46 +300,37 @@ describe("summary pressure gate and tuning diagnostics", () => {
 			expect(qSwitched.a?.firstKeptEntryId).toBe("u3"); // ready prefix cut taken now
 			const applied = selectPlan(qSwitched, switched)!;
 			expect(applied.firstKeptEntryId).toBe("u3"); // compacts only what already has a summary; keeps u3..u6 untouched!
-			expect(switched.summaryGate).toMatchObject({ eligible: true, prepareEligible: true, reason: "pressure" });
+			expect(switched.summaryGate).toMatchObject({ eligible: true, reason: "pressure" });
 		}
 	});
 
-	test("1M applies a READY prefix above 400K, but only prepares below it", () => {
+	test("1M applies a READY prefix above 400K, and neither applies nor writes one below it", () => {
 		delete process.env.PI_ZIP_SUMMARY_AT;
 		for (const [chars, eligible] of [[790_000, false], [810_000, true]] as const) {
 			const entries = [U("u1", "old"), AX("x1", chars), U("u2", "old"), AX("x2", chars), U("u3", "prev"), A("a3"), U("u4", "now")];
 			const o: PlanOpts = { cwd: ".", promptPending: false, coldCap: 40_000, model: { contextWindow: 1_000_000 }, ready: ["u3"], readySizes: { u3: 4_000 }, application: true, law: at(0, 2_500) };
 			const q = plan(entries, o)!;
 			expect(q.f.ctxAfterFolds > 400_000).toBe(eligible);
-			expect(o.summaryGate).toMatchObject({ threshold: 400_000, prepareThreshold: SUMMARY_PRESSURE_CAP, prepareEligible: true, eligible, reason: eligible ? "pressure" : "prepare-only" });
+			expect(o.summaryGate).toMatchObject({ threshold: 400_000, eligible, reason: eligible ? "pressure" : "below-pressure" });
+			if (!eligible) expect(q.c).toBeNull();
 			expect(q.a?.firstKeptEntryId ?? null).toBe(eligible ? "u3" : null);
 			expect(selectPlan(q, o)?.firstKeptEntryId ?? null).toBe(eligible ? "u3" : null);
 		}
 	});
 
-	test("speculative checkpoints refresh for uncovered pressure and material progress, not a new cut ID", () => {
+	test("a decision, settle or the timer asks for a summary only from the threshold on, never for an unapplied one below it", () => {
 		delete process.env.PI_ZIP_SUMMARY_AT;
-		const entries = [U("u1", "old"), AX("x1", 300_000), U("u2", "old"), AX("x2", 300_000), U("u3", "prev"), A("a3"), U("u4", "now")];
 		const opts = (cutAt?: string, foldsOnly?: boolean, ready?: readonly string[]) => ({ o: { cwd: ".", coldCap: 40_000, model: { contextWindow: 1_000_000 }, promptPending: false, law: at(0, 2500), cutAt, foldsOnly, ready } });
+		for (const [chars, wanted] of [[300_000, null], [790_000, null], [810_000, "u3"]] as const) {
+			const entries = [U("u1", "old"), AX("x1", chars), U("u2", "old"), AX("x2", chars), U("u3", "prev"), A("a3"), U("u4", "now")];
+			expect(decideEdits({ at: "turn_end", justEdited: false, pWarm: 0, entries, ready: [], opts }).produce?.firstKeptEntryId ?? null).toBe(wanted);
+			expect(candidateOf(entries, opts, [], "timer").r.p?.firstKeptEntryId ?? null).toBe(wanted);
+		}
+		// A READY summary below the threshold does not make a deeper one wanted, whatever the suffix grew by.
+		const grown = [U("u1", "old"), AX("x1", 300_000), U("u2", "old"), AX("x2", 300_000), U("u3", "prev"), AX("x3", 600_000), U("u4", "later"), A("a4"), U("u5", "now")];
 		const ready = [{ key: "u3", running: false, summaryTokens: 4_000 }];
-		const decide = () => decideEdits({ at: "turn_end", justEdited: false, pWarm: 0, entries, ready, opts });
-		// The new legal cut at u4 adds only two tokens to the existing ~150K prefix. Even an oversized suffix cannot justify it.
-		entries.push(AX("x4", 600_000), U("u5", "later"));
-		const suppressed = decide();
-		expect(suppressed.produce).toBeNull();
-		expect(suppressed.o.summaryGate?.checkpoint).toMatchObject({ key: "u3", refresh: false });
-		expect(suppressed.o.summaryGate!.checkpoint!.advance).toBeLessThan(10);
-		// Once u4 is eligible, substantial new coverage exists and the remaining suffix is under pressure.
-		entries.push(AX("x5", 4_000), U("u6", "latest"));
-		expect(decide().produce?.firstKeptEntryId).toBe("u5");
-		expect(candidateOf(entries, opts, ready, "timer").r.p?.firstKeptEntryId).toBe("u5");
-		// Once that checkpoint is ready, no duplicate/full-prefix refresh is needed for the small remainder.
-		ready.push({ key: "u5", running: false, summaryTokens: 4_000 });
-		expect(decide().produce).toBeNull();
-		// Material progress alone is insufficient while the existing checkpoint still covers the small-window return.
-		const covered = [U("c1", "old"), AX("cx1", 600_000), U("c2", "covered"), AX("cx2", 200_000), U("c3", "prev"), A("ca3"), U("c4", "now")];
-		const q = plan(covered, { ...opts().o, application: true, ready: ["c2"], readySizes: { c2: 4_000 } })!;
-		expect(q.c).toBeNull(); // 54K after the checkpoint is below 140K, despite another 50K of eligible coverage
+		expect(decideEdits({ at: "turn_end", justEdited: false, pWarm: 0, entries: grown, ready, opts }).produce).toBeNull();
+		expect(candidateOf(grown, opts, ready, "timer").r.p).toBeNull();
 	});
 
 	test("post-fold calibrated context decides summary eligibility: folding below 0.8 * room blocks summary even when pre-fold was above it and cache is cold", () => {
