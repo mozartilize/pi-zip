@@ -45,6 +45,9 @@ export const pendingNote = (n: number) =>
 export const NOTHING_NOTE = "[pi-zip: the historical retrieval for this request found nothing relevant in earlier session records.]";
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** PI_ZIP_RETRIEVAL=0 (or false/no/off): no background retrieval for any prompt (no planner or answer call, no note). The index and
+ *  zip_recall are unaffected. Echoed in the memory_config record. */
+export const retrievalEnabled = () => !/^(0|false|no|off)$/i.test(process.env.PI_ZIP_RETRIEVAL ?? "");
 /** PI_ZIP_RETRIEVAL_TIMEOUT_MS, also echoed in the memory_config record. */
 export const retrievalTimeoutMs = () => (Number(process.env.PI_ZIP_RETRIEVAL_TIMEOUT_MS) > 0 ? Number(process.env.PI_ZIP_RETRIEVAL_TIMEOUT_MS) : 20_000);
 const clip = (s: string, n: number) => {
@@ -156,7 +159,7 @@ export class Memory {
 					type: "memory_config", why,
 					storage: src.file === null ? "memory" : "disk",
 					modelRef: process.env.PI_ZIP_JUDGE_MODEL ?? "(cheapest 32K model of the current provider)",
-					timeoutMs: retrievalTimeoutMs(), minHits: retrievalMinHits(), trace: memoryTraceEnabled(),
+					retrieval: retrievalEnabled(), timeoutMs: retrievalTimeoutMs(), minHits: retrievalMinHits(), trace: memoryTraceEnabled(),
 					limits: DEFAULT_LIMITS, packet: PACKET_LIMITS, backfillBatch: BACKFILL_ENTRIES,
 				});
 			}
@@ -259,6 +262,7 @@ export class Memory {
 		const latency: Record<string, number> = {};
 		let background = false;
 		try {
+			if (!retrievalEnabled()) return void (rec.skip = "disabled");
 			const src0 = readSource(ctx);
 			if (!src0 || !src0.entries.length) return void (rec.skip = "no session entries");
 			const scope = scopeOf(ctx);

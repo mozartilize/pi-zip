@@ -43,11 +43,30 @@ export function callOf(calls: Calls, msg: Any): Call | undefined {
 	return calls.get(msg?.toolCallId);
 }
 
-/** Only fresh cold advice can shorten the ordinary age gate; 0 on either gate disables this path. */
-export function earlyCold(b: Block, o: PlanOpts): boolean {
+/** Agent instruction files: skills, AGENTS.md / CLAUDE.md / GEMINI.md, copilot-instructions.md and *.instructions.md. */
+const INSTRUCTION_FILE = /(?:^|[\\/])(?:SKILL|AGENTS|CLAUDE|GEMINI|copilot-instructions|[^\\/]+\.instructions)\.md$/i;
+
+/** The call read an agent instruction file. The model keeps applying such rules after the step that read them, so a judge's
+ *  "finished, not needed" answer does not mean the output is no longer needed. */
+export function instructionFile(call: Call | undefined): boolean {
+	let a = call?.args;
+	// MCP gateways carry the actual tool arguments as an object or a JSON string.
+	if ((call?.name === "mcp" || call?.name?.startsWith("mcp__")) && typeof a?.tool === "string") {
+		a = a.args;
+		if (typeof a === "string") {
+			try { a = JSON.parse(a); } catch { return false; }
+		}
+	}
+	return [a?.path, a?.file_path, ...(Array.isArray(a?.paths) ? a.paths : [])]
+		.some((p) => typeof p === "string" && INSTRUCTION_FILE.test(p));
+}
+
+/** Only fresh cold advice can shorten the ordinary age gate; 0 on either gate disables this path. An instruction file never folds
+ *  early: it still folds at the regular age. Pass the result's own call (callOf); undefined skips the instruction-file test. */
+export function earlyCold(b: Block, o: PlanOpts, call: Call | undefined): boolean {
 	const regular = o.inturnAge ?? settings().inturnAge, early = o.earlyFoldAge ?? 0;
 	return regular > 0 && early > 0 && b.age >= early && b.age < regular && !b.msg.isError
-		&& o.verdicts?.get(handleFor(b.entryId!)) === "cold";
+		&& o.verdicts?.get(handleFor(b.entryId!)) === "cold" && !instructionFile(call);
 }
 
 /** Candidate groups in planner order. Shared with the background judge; economics still belongs to plan(). */
@@ -80,7 +99,8 @@ export function foldCandidates(blocks: Block[], calls: Calls, o: PlanOpts, reaso
 			const relaxed = o.pause && b.userTurn < turns && rereadable();
 			if (relaxed) { groups[1].push(b); reason("pause-rereadable"); }
 			if (age > 0 && b.age >= age) { groups[2].push(b); if (!relaxed) reason("regular-age"); }
-			else if (earlyCold(b, o)) { groups[2].push(b); if (!relaxed) reason("early-cold"); }
+			else if (earlyCold(b, o, call)) { groups[2].push(b); if (!relaxed) reason("early-cold"); }
+			else if (!relaxed && earlyCold(b, o, undefined)) reason("instruction-file");
 		}
 	}
 	return groups;

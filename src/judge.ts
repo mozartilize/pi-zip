@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, normalize, resolve } from "node:path";
 import { settings, type Block, type PlanOpts } from "./plan.ts";
-import { callOf, foldCandidates, foldPlaceholder, type Calls } from "./fold-policy.ts";
+import { callOf, foldCandidates, foldPlaceholder, instructionFile, type Calls } from "./fold-policy.ts";
 import type { Verdict } from "./plan-fork.ts";
 import { handleFor, handleTokens, outcomeHint, pickKeyLines, shortArgs, RECALL_TOOL } from "./fold-format.ts";
 import { modelRef, reasoningFor, supportedThinking } from "./model-pick.ts";
@@ -904,7 +904,10 @@ export class Judge {
 		const handleOf = (b: Block) => (b.idx !== undefined && this.index.slots[b.idx]?.entryId === b.entryId && this.index.slots[b.idx]?.handle) || handleFor(b.entryId!);
 		// Score prospective early candidates before they have labels. The planner still requires a cold verdict; lowering its
 		// gate alone would otherwise leave these outputs unscored until the ordinary age was reached.
-		const eligible = [...new Set(foldCandidates(blocks, calls, { ...opts, inturnAge: scoringAge }).flat())]
+		const [old, relaxed, inturn] = foldCandidates(blocks, calls, { ...opts, inturnAge: scoringAge });
+		// Instruction reads cannot use early advice. Keep them only when an ordinary policy already permits folding.
+		const eligible = [...new Set([...old, ...relaxed, ...inturn.filter((b) => b.age >= regularAge
+			|| opts.rescue?.force?.has(b.entryId!) || !instructionFile(callOf(calls, b.msg)))])]
 			.filter((b) => b.age >= this.judgeAge && stale(handleOf(b)));
 		const selected = new Set([...this.citedFolded].filter(stale));
 		const foldedHit = selected.size > 0;

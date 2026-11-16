@@ -181,6 +181,7 @@ Key memory properties:
   earlier notes no more (one uncached request).
 
 Configuration:
+- `PI_ZIP_RETRIEVAL=0`: Disables background retrieval (no planner or answer call, no note). Indexing and `zip_recall` still work.
 - `PI_ZIP_JUDGE_MODEL`: Model used for memory planner and answer calls.
 - `PI_ZIP_RETRIEVAL_TIMEOUT_MS`: Call timeout in milliseconds (default: 20000).
 - `PI_ZIP_RETRIEVAL_MIN_HITS`: Minimum FTS hits needed to run answer calls (default: 11).
@@ -211,6 +212,11 @@ The judge classifies tool outputs to optimize folding order.
   - `N Y N` sets `cold`.
   - Other combinations set `warm`.
 - **Early folding:** Valid `cold` verdicts allow non-error outputs to fold at age 10 instead of 60.
+  Structured reads of agent instruction files (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `copilot-instructions.md`,
+  `*.instructions.md`) cannot use this early gate: the model keeps applying those rules after the step that read them.
+  This covers `path`, `file_path`, batched `paths`, and MCP `args` supplied as an object or JSON string.
+  The judge excludes these reads from early-only scoring batches. Regular-age, old-turn, pause and rescue eligibility,
+  and lookup of cited folded outputs, remain unchanged.
 - **Deterministic supersession:** Outputs superseded by identical calls or later file edits become `cold` without model calls.
 - **Failure handling:** Two consecutive failures disable the judge for the rest of the run.
   Verdicts expire after 20 requests.

@@ -564,6 +564,50 @@ describe("judge folds keep the existing decision", () => {
 		expect(plan(entries, { ...opts, coldCap: 1_000_000 })).toBeNull(); // no new rewrite below the target
 	});
 
+	test("a cold instruction file never folds early but still folds at the regular age; look-alike paths fold early", () => {
+		const entries = longTurn(72); // r_i is 73 - i requests old: r13 is 60, r20..r27 are 53..46
+		const paths: Record<number, string> = {
+			13: ".agents/skills/psql-tracing/SKILL.md", // regular age: the exemption must not block it
+			20: ".agents/skills/psql-tracing/SKILL.md", 21: ".github/instructions/general.instructions.md", 22: "/home/u/p/AGENTS.md",
+			23: "C:\\p\\CLAUDE.md", 24: ".github/copilot-instructions.md",
+			25: "README.md", 26: "notes/MYSKILL.md", 27: "docs/SKILL.md.bak", 28: "src/instructions.md",
+		};
+		for (const [i, path] of Object.entries(paths)) Object.assign(entries.find((e) => e.sourceEntry.id === `a${i}`).messages[0].content[1], { name: "read", arguments: { path } });
+		const blocks = buildBlocks(entries), calls = toolCallIndex(blocks);
+		const verdicts = new Map([13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30].map((i) => [h(i), "cold" as const]));
+		const reasons = new Map<string, string>();
+		const ids = foldCandidates(blocks, calls, plannerOpts(entries, { earlyFoldAge: 10, inturnAge: 60, verdicts }), reasons)[2].map((b) => b.entryId);
+		for (const i of [20, 21, 22, 23, 24]) { expect(ids).not.toContain(`r${i}`); expect(reasons.get(`r${i}`)).toBe("instruction-file"); }
+		for (const i of [25, 26, 27, 28, 30]) { expect(ids).toContain(`r${i}`); expect(reasons.get(`r${i}`)).toBe("early-cold"); }
+		expect(ids).toContain("r13");
+		expect(reasons.get("r13")).toBe("regular-age");
+		expect(reasons.get("r31")).toBe("protected-age"); // unscored control: the window alone admits nothing
+	});
+
+	test("batched and MCP instruction reads stay out of early plans; ordinary paths and malformed wrappers do not", () => {
+		const variants: Array<[Any, boolean]> = [
+			[{ name: "tilth_read", arguments: { paths: ["README.md", "skills/review/SKILL.md"] } }, true],
+			[{ name: "mcp", arguments: { tool: "tilth_read", args: { path: "skills/review/SKILL.md" } } }, true],
+			[{ name: "mcp", arguments: { tool: "tilth_read", args: JSON.stringify({ paths: ["README.md", ".github/rules.instructions.md"] }) } }, true],
+			[{ name: "mcp__tilth", arguments: { tool: "tilth_read", args: { path: "AGENTS.md" } } }, true],
+			[{ name: "read", arguments: { file_path: "GEMINI.md" } }, true],
+			[{ name: "tilth_read", arguments: { paths: ["README.md", "notes/MYSKILL.md", "docs/SKILL.md.bak"] } }, false],
+			[{ name: "mcp", arguments: { tool: "tilth_read", args: { path: "README.md", note: "SKILL.md" } } }, false],
+			[{ name: "mcp", arguments: { tool: "tilth_read", args: JSON.stringify({ path: "README.md", note: "SKILL.md" }) } }, false],
+			[{ name: "mcp", arguments: { tool: "tilth_read", args: '{"path":"SKILL.md"' } }, false],
+		];
+		for (const [call, protectedRead] of variants) {
+			const entries = longTurn(24); // r15 is age 10; every other output is unscored and younger than 60.
+			Object.assign(entries.find((e) => e.sourceEntry.id === "a15").messages[0].content[1], call);
+			const p = planContext(entries, plannerOpts(entries, { coldCap: 4000, earlyFoldAge: 10, inturnAge: 60, verdicts: new Map([[h(15), "cold"]]) }));
+			expect(p?.folds.map((f) => f.entryId) ?? []).toEqual(protectedRead ? [] : ["r15"]);
+			if (p) {
+				expect(p.folds[0].earlyFold).toEqual({ minAge: 10, regularAge: 60 });
+				expect(checkEdits(p.blocks, p.userTurns, p.folds, null)).toBeNull();
+			}
+		}
+	});
+
 	test("early candidates still obey automatic prefix, recall-output and reread-only protections", () => {
 		const entries = longTurn(24), blocks = buildBlocks(entries), calls = toolCallIndex(blocks);
 		const target = blocks.find((b) => b.entryId === "r15")!;
@@ -672,6 +716,47 @@ describe("incremental judge selection", () => {
 			}
 		}
 	});
+	test("instruction reads do not fill an early judge batch; five ordinary candidates still trigger it", async () => {
+		for (const ordinary of [0, 4, 5]) {
+			const rounds = 14 + ordinary, entries = longTurn(rounds);
+			// There are exactly 5 + ordinary outputs aged at least 10; the first five are instruction reads.
+			for (let i = 1; i <= 5; i++) Object.assign(entries.find((e) => e.sourceEntry.id === `a${i}`).messages[0].content[1],
+				{ name: "read", arguments: { path: `skills/s${i}/SKILL.md` } });
+			const r = rig();
+			r.run(rounds, buildBlocks(entries), 40_000, { inturnAge: 60, earlyFoldAge: 10 });
+			await r.judge.running;
+			expect(r.calls).toHaveLength(ordinary === 5 ? 1 : 0);
+			const handles = Array.from({ length: ordinary }, (_, i) => h(i + 6));
+			if (ordinary < 5) expect(r.records.find((x) => x.type === "judge_skip")).toMatchObject({ reason: "batch-too-small", handles });
+			else expect(r.records.find((x) => x.type === "judge").verdicts.map((v: Any) => v.h)).toEqual(handles);
+		}
+	});
+
+	test("instruction reads still qualify at the regular age, in old turns, for rescue and for a cited folded lookup", async () => {
+		for (const mode of ["regular", "old-turn", "rescue", "folded"]) {
+			let entries = longTurn(mode === "regular" ? 64 : 14);
+			for (const e of entries) {
+				const call = e.messages[0].content?.[1];
+				if (call?.type === "toolCall") Object.assign(call, { name: "tilth_read", arguments: { paths: ["README.md", `skills/${e.sourceEntry.id}/SKILL.md`] } });
+			}
+			if (mode === "old-turn") entries.push(U("u2", "second"), A("second"), U("u3", "third"), A("third"));
+			if (mode === "folded") {
+				entries = project(entries, [{ type: "context_edit", targetId: "r1", replacement: { content: [{ type: "text", text: "folded" }] } }]);
+				const ref = A("lookup"); ref.messages[0].content = [{ type: "text", text: `Need ${h(1)}` }]; entries.push(ref);
+			}
+			const r = rig();
+			r.run(100, buildBlocks(entries), 40_000, { inturnAge: 60, earlyFoldAge: 10,
+				...(mode === "rescue" ? { rescue: { force: new Set(["r1", "r2", "r3", "r4", "r5"]) } } : {}) });
+			await r.judge.running;
+			expect(r.calls).toHaveLength(1);
+			// Regular: r5 is 60, r6 is 59. Old turns: two new requests put r7 at age 10. A folded reference needs no batch.
+			const n = mode === "folded" ? 1 : mode === "old-turn" ? 7 : 5;
+			const record = r.records.find((x) => x.type === "judge");
+			expect(record.verdicts.map((v: Any) => v.h)).toEqual(Array.from({ length: n }, (_, i) => h(i + 1)));
+			expect(record.folded).toBe(mode === "folded" ? 1 : 0);
+		}
+	});
+
 	test("default protected outputs generate no call; age 60 and size boundaries use planner candidates", async () => {
 		const r = rig();
 		r.run(24, r.blocks, 40_000, { inturnAge: 60 });

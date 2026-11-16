@@ -4,6 +4,13 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- A judge `cold` verdict no longer folds a read of an agent instruction file (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`,
+  `GEMINI.md`, `copilot-instructions.md`, `*.instructions.md`) at age 10; it folds at the regular age. In recent sessions the
+  model recalled early-folded `SKILL.md` outputs 11 times. The fold decision records the reason `instruction-file`.
+  Protection covers structured single-path and batched reads, including MCP arguments supplied as objects or JSON strings.
+  Instruction reads no longer count toward early-only judge batches; ordinary folding policies and cited folded lookups are unchanged.
+- `PI_ZIP_RETRIEVAL=0` (or `false`/`no`/`off`) disables background retrieval: no planner or answer call and no note. The
+  record is `memory_retrieval` with `stage: "disabled"`; `memory_config` echoes `retrieval`. Default stays on.
 - Summaries are no longer written ahead of the application threshold. The separate preparation threshold
   (`min(0.8 * room, 140,339)`) is removed: a summary call starts only when context after folds reaches
   `min(0.8 * room, 400,000)`, where it is also applied. On large windows the earlier calls were rarely applied and each

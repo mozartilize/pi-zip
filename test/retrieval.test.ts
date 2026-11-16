@@ -1005,6 +1005,21 @@ describe("Memory at a new user prompt", () => {
 		} finally { mem.shutdown(); }
 	});
 
+	test("PI_ZIP_RETRIEVAL=0 makes no model call and no note; other values keep retrieval on", async () => {
+		try {
+			for (const off of ["0", "false", "OFF"]) {
+				process.env.PI_ZIP_RETRIEVAL = off;
+				const r = await run([PLAN, ANSWER]);
+				expect([r.sent.length, r.note, r.retrieval.stage, r.retrieval.calls]).toEqual([0, null, "disabled", []]);
+			}
+			for (const on of ["1", ""]) {
+				process.env.PI_ZIP_RETRIEVAL = on;
+				const r = await run([PLAN, ANSWER]);
+				expect([r.sent.length, r.retrieval.stage, r.note?.found]).toEqual([2, "prepared", true]);
+			}
+		} finally { delete process.env.PI_ZIP_RETRIEVAL; }
+	});
+
 	test("the weak-search gate passes at its threshold, not only above it", async () => {
 		const baseline = await run([PLAN, ANSWER]);
 		const hits = baseline.retrieval.hits;
