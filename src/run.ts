@@ -645,9 +645,10 @@ export class Zip implements ZipControl {
 		this.liveCtx = ctx;
 		const runs = this.runStarts;
 		const s = await this.readStart(ctx, true);
+		s.nat = await this.inputCompaction(ctx);
 		const ready = this.readyArts(this.branch(ctx)).length > 0;
 		if (s.clk.cold && this.bg && !ready) s.note = { native: "summary not finished when the prompt came" };
-		if (ready) await this.compactReady(ctx, e, s, "input");
+		if (ready && !s.nat) await this.compactReady(ctx, e, s, "input");
 		s.head = headOf(this.branch(ctx));
 		if (runs === this.runStarts) this.start = s; // a run that started meanwhile is not this prompt's: it read its own start
 		else this.ledger({ type: "start_dropped", reason: "a run started while the prompt's input was handled", native: !!s.nat });
@@ -1279,8 +1280,8 @@ export class Zip implements ZipControl {
 		return recs.length ? { entries: [...e.entries, ...recs] } : undefined;
 	}
 
-	/** The shell for core.want: one background start and one timer slot, shared by all three triggers. */
-	private want(at: "run" | "turn_end" | "settle" | "timer", ctx: Any, candidate?: PlanResult | null, entries?: Any[], futureOnly = false) {
+	/** The shell for core.want: one background start and one timer slot, shared by all triggers. */
+	private want(at: "run" | "turn_end" | "settle" | "timer" | "model_select", ctx: Any, candidate?: PlanResult | null, entries?: Any[], futureOnly = false) {
 		const decision = at === "run" || at === "turn_end";
 		if (!this.active() || !ctx?.model || (!decision && this.inRun)) return;
 		try {
@@ -1292,12 +1293,14 @@ export class Zip implements ZipControl {
 			if (this.bg && (this.bg.head !== headOf(branch) || !(candidate ? candidate.blocks.some((b) => b.entryId === this.bg!.key) : view.some((e: Any) => e.sourceEntry?.id === this.bg!.key)))) this.discardBg("replaced");
 			const outer = this.frozen;
 			this.frozen = { branch: this.branch(ctx), scales: new Map() }; // read after a discard above, which may have appended its record
+			const lastModel = this.lastModelKey || this.prevKey || lastPrompt(this.frozen.branch).key;
+			const coldSwitch = at === "model_select" && !!lastModel && lastModel !== modelKey(ctx.model);
 			let w: ReturnType<typeof want>;
 			try {
-				w = want({ at: decision ? "decision" : at, now, lastTouch: Math.max(this.lastReqMs, lastMessageMs(branch)), ttlMs, avail: this.avail(branch), candidate,
-					survival: (g) => process.env.PI_ZIP_TTL_SECS ? (g <= ttlMs / 1000 ? 1 : 0) : pWarm(this.ent, g, ttlMs / 1000).p,
+				w = want({ at: decision ? "decision" : at === "model_select" ? "settle" : at, now, lastTouch: Math.max(this.lastReqMs, lastMessageMs(branch)), ttlMs, avail: this.avail(branch), candidate,
+					survival: coldSwitch ? () => 0 : (g) => process.env.PI_ZIP_TTL_SECS ? (g <= ttlMs / 1000 ? 1 : 0) : pWarm(this.ent, g, ttlMs / 1000).p,
 					plan: (p, pause, have) => {
-						return candidateOf(view, (cutAt, foldsOnly, ready) => this.opts(ctx, true, view, p, pause, cutAt, foldsOnly, ready), have, "want").r.p;
+						return candidateOf(view, (cutAt, foldsOnly, ready) => this.opts(ctx, true, view, p, pause || coldSwitch, cutAt, foldsOnly, ready), have, "want").r.p;
 					}, latency: (p) => this.ent?.call ? this.ent.call.ms * p.scale.c * p.prefixTokens / this.ent.call.tokens : 0,
 				});
 			} finally {
@@ -1311,7 +1314,7 @@ export class Zip implements ZipControl {
 			if (delay <= 0) {
 				if (!futureOnly && (!this.bg || this.bg.aborted)) this.startBg(w.p, ctx);
 				// After the warm start, ask the same rule for the pause's deadline.
-				if (at === "settle") this.want("timer", ctx, undefined, view);
+				if (at === "settle" || (at === "model_select" && !coldSwitch)) this.want("timer", ctx, undefined, view);
 			} else if (!decision && (!futureOnly || delay > 0)) {
 				const gen = ++this.timerGen;
 				this.timer = setTimeout(async () => {
@@ -1614,10 +1617,31 @@ export class Zip implements ZipControl {
 		return { entries: [...e.entries, ...ours] }; // append, never overwrite other extensions' drafts
 	}
 
-	/** Pi's model_select (/model, cycling, restore): a switch in the middle of a run is not seen by any run start. */
-	modelSelect(model: Any) {
+	/** Pi's model_select (/model, cycling, restore): a switch in the middle of a run is not seen by any run start.
+	 *  When idle after a run of this process, re-evaluate the producer for the new model's window and token scale. */
+	modelSelect(model: Any, ctx?: Any, source?: string) {
 		this.onModelSelect();
 		if (model) this.model = model;
+		if (!ctx || this.inRun || !this.active() || !this.ranHere || source === "restore") return;
+		const c = model && ctx.model !== model ? Object.create(ctx, { model: { value: model, enumerable: true, configurable: true } }) : ctx;
+		if (!c.model || typeof c.sessionManager?.buildSessionProjection !== "function") return;
+		this.cancelTimer();
+		this.cancelDoor();
+		if (this.shouldSkipSwitchProducer(c)) return;
+		if (source === "cycle") {
+			// Ctrl+P cycling often passes through several models quickly: wait briefly before starting a summary call.
+			const gen = ++this.timerGen;
+			this.timer = setTimeout(() => {
+				this.timer = null;
+				if (gen !== this.timerGen || this.inRun || !this.active()) return;
+				this.want("model_select", c);
+				this.armDoor(c, false);
+			}, 1500);
+			this.timer.unref?.();
+			return;
+		}
+		this.want("model_select", c);
+		this.armDoor(c, false);
 	}
 
 	/** Main context preparation owns this snapshot; Pi's warmer replays payload hooks without another context transform. */
@@ -1843,6 +1867,7 @@ export class Zip implements ZipControl {
 	protected restoreExtensionState(_branch: Any[]): void {}
 	protected onShutdown(): void {}
 	protected materializeRequests(_ctx: Any): string | null { return null; }
+	protected async inputCompaction(_ctx: Any): Promise<NativeRun | null> { return null; }
 	protected thresholdCompaction(_e: Any, _ctx?: Any): Any { return undefined; }
 	protected extendAvailability(_branch: Any[], _out: Avail[]): void {}
 	protected contextBlocked(_ctx: Any, _messages: Any[]): boolean { return false; }
@@ -1859,6 +1884,7 @@ export class Zip implements ZipControl {
 		return checkEdits(o.blocks, o.userTurns, live, cut);
 	}
 	protected onModelSelect(): void {}
+	protected shouldSkipSwitchProducer(_ctx: Any): boolean { return false; }
 	protected onRequestModel(_model: Any): void {}
 	protected onMessageEnd(_m: Any): void {}
 	protected onFoldsCommitted(_folds: FoldTarget[]): void {}

@@ -20,6 +20,7 @@ Summary compaction uses one pressure threshold: `min(0.8 * room, 400,000)` token
 ## Model switches and rescue compaction
 
 Pi checks its compaction threshold before each request, ahead of extension hooks.
+When pi-zip's calibrated estimate exceeds the new window but Pi's estimate does not, the typed prompt's input hook asks Pi to compact before the run starts.
 When you switch to a smaller window, pi-zip resolves the pressure with minimal information loss:
 
 1. **Folds only:** If folds alone fit within 90% of the new window, pi-zip cancels compaction.

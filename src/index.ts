@@ -179,7 +179,7 @@ export default function piZip(pi: ExtensionAPI) {
 		const guarded = await zip.providerRequest(e, ctx);
 		return recallProviderPayload((e as Any).api ?? ctx?.model?.api, guarded ?? e.payload) ?? guarded;
 	});
-	pi.on("model_select", (e) => zip.modelSelect(e.model)); // a mid-run /model has no run start
+	pi.on("model_select", (e, ctx) => zip.modelSelect(e.model, ctx, e.source)); // a mid-run /model has no run start
 	pi.on("tool_call", (e, ctx) => zip.toolCall(e, ctx)); // a recall file named by a built-in tool: this machine's copy, written on demand
 	// Pi's idle cache warming: observed only (the return value is undefined, so Pi's own decision stands); an older Pi never fires it
 	pi.on("cache_warming_decision", (e, ctx) => zip.cacheWarmingDecision(e, ctx));

@@ -1,5 +1,5 @@
 // Fork runtime: inherit the upstream lifecycle/producer and implement only the extension policies.
-import { Zip, errText, waitFor, type NativeRun } from "./run.ts";
+import { Zip, NATIVE_MARKER, errText, waitFor, type NativeRun } from "./run.ts";
 import { type Any, PRODUCT, textOf } from "./util.ts";
 import { lastPrompt, modelKey } from "./cache.ts";
 import { candidateOf, checkEdits, headOf, type Avail } from "./core.ts";
@@ -15,6 +15,8 @@ import { RequestNotes, type RequestMemory } from "./request-notes.ts";
 import { fitModelSwitch } from "./model-switch.ts";
 import { recoverLength } from "./length-recovery.ts";
 
+const SWITCH_MARKER = `${NATIVE_MARKER} model-switch`;
+
 export class ZipFork extends Zip {
 
 	private judge = new Judge((rec) => this.ledger(rec));
@@ -23,6 +25,7 @@ export class ZipFork extends Zip {
 	private stuckNoted = false;
 	// model switch: the folds-only plan a cancelled threshold compaction hands this run, the compaction Pi is committing, the rescue folds
 	// allowed in protected turns until committed, and the newest request's model (its larger window reads a prefix the new one cannot)
+	private switchInput = false;
 	private switchRun: { o: PlanOpts; cal: Scale; p: PlanResult } | null = null;
 	private switchPending: (NativeRun & { key: string; waitMs: number }) | null = null;
 	private overflowFailedKeys = new Set<string>();
@@ -101,6 +104,48 @@ export class ZipFork extends Zip {
 	}
 
 
+	private switchPlan(ctx: Any, entries: Any[], rescue?: PlanOpts["rescue"]) {
+		const avail = this.ready(this.branch(ctx)).filter(a => !a.running);
+		const { o, cal } = this.opts(ctx, false, entries, 0, true, undefined, false, avail.map(a => a.key));
+		o.readySizes = Object.fromEntries(avail.filter(a => a.summaryTokens !== undefined).map(a => [a.key, a.summaryTokens!]));
+		if (rescue) o.rescue = rescue;
+		return { o, cal, q: plan(entries, o) };
+	}
+
+	/** Pi's estimate/threshold can miss our calibrated safe room. Fit at idle input, before compact() would abort the new run. */
+	protected override async inputCompaction(ctx: Any): Promise<NativeRun | null> {
+		if (!this.switchedModel(ctx) || typeof ctx.compact !== "function") return null;
+		const room = compactionRoom(ctx.model, this.reserve(ctx));
+		if (room === null) return null;
+		const { q } = this.switchPlan(ctx, ctx.sessionManager.buildSessionProjection().entries);
+		if (!q || q.f.ctxAfterFolds < room) return null;
+		this.cancelTimer();
+		this.cancelDoor();
+		this.nativeRun = null;
+		this.switchInput = true;
+		try {
+			return await new Promise<NativeRun | null>((resolve) => ctx.compact({
+				customInstructions: SWITCH_MARKER,
+				onComplete: () => resolve(this.nativeRun),
+				onError: (err: unknown) => {
+					this.ledger({ type: "model_switch_compaction_failed", error: errText(err) });
+					resolve(null);
+				},
+			}));
+		} finally {
+			this.switchInput = false;
+			if (this.switchPending) this.rescueIds.clear();
+			this.switchPending = null;
+		}
+	}
+
+	override sessionBeforeCompact(e?: Any, ctx?: Any): Any {
+		if (e?.customInstructions !== SWITCH_MARKER) return super.sessionBeforeCompact(e, ctx);
+		if (!this.switchInput || !ctx || !this.active() || !this.switchedModel(ctx)) return { cancel: true };
+		this.switchInput = false; // answer only the preflight we asked for, never a late or replayed marker
+		return this.switchCompact(e, ctx);
+	}
+
 	/**
 	 * Pi checks its compaction threshold before context hooks, so a switch to a smaller window is fitted here, least loss first:
 	 * 1. folds alone fit: cancel Pi's compaction; this run's next request carries the folds;
@@ -113,13 +158,7 @@ export class ZipFork extends Zip {
 	private async switchCompact(e: Any, ctx: Any): Promise<Any> {
 		return fitModelSwitch(e, ctx, {
 			reserve: this.reserve(ctx), branch: () => this.branch(ctx), ready: () => this.readyArts(this.branch(ctx)),
-			planFor: (entries, rescue) => {
-				const avail = this.ready(this.branch(ctx)).filter(a => !a.running);
-				const { o, cal } = this.opts(ctx, false, entries, 0, true, undefined, false, avail.map(a => a.key));
-				o.readySizes = Object.fromEntries(avail.filter(a => a.summaryTokens !== undefined).map(a => [a.key, a.summaryTokens!]));
-				if (rescue) o.rescue = rescue;
-				return { o, cal, q: plan(entries, o) };
-			},
+			planFor: (entries, rescue) => this.switchPlan(ctx, entries, rescue),
 			useFolds: p => { this.switchRun = p; this.replan(); },
 			background: (head, signal) => {
 				const bg = this.bg;
@@ -262,6 +301,15 @@ export class ZipFork extends Zip {
 		this.judge.stop("model-changed");
 		this.judge.verdicts.clear();
 		if (this.inRun) this.judge.startRun();
+	}
+	/** Smaller-window overflow switches are handled by fitModelSwitch/inputCompaction (which uses the larger previous model to write
+	 *  the cut); starting an ordinary background call on the smaller model here would truncate the prefix or race that flow. */
+	protected override shouldSkipSwitchProducer(ctx: Any): boolean {
+		if (!this.switchedModel(ctx)) return false;
+		const room = compactionRoom(ctx.model, this.reserve(ctx));
+		if (room === null) return false;
+		const { q } = this.switchPlan(ctx, ctx.sessionManager.buildSessionProjection().entries);
+		return !!q && q.f.ctxAfterFolds >= room;
 	}
 	protected override onSetOff(off: boolean) {
 		if (!off && this.inRun) this.judge.startRun();

@@ -180,7 +180,7 @@ async function rig(setup: (sm: SessionManager) => void = populate, opts: RigOpts
 				const settings = { enabled: true, reserveTokens: 16_384, keepRecentTokens: opts.settings?.compaction?.keepRecentTokens ?? 20_000 };
 				const preparation = prepareCompaction(branch as Any, settings);
 				if (!preparation) throw new Error(branch[branch.length - 1]?.type === "compaction" ? "Already compacted" : "Nothing to compact (session too small)");
-				const result: Any = await runner.emit({ type: "session_before_compact", preparation, branchEntries: branch, reason: "manual", willRetry: false, signal: controller.signal } as Any);
+				const result: Any = await runner.emit({ type: "session_before_compact", preparation, branchEntries: branch, customInstructions: options?.customInstructions, reason: "manual", willRetry: false, signal: controller.signal } as Any);
 				if (result?.cancel) throw new Error("Compaction cancelled");
 				if (!result?.compaction) throw new Error("rig: Pi would write its own summary with the model here");
 				if (controller.signal.aborted) throw new Error("Compaction cancelled");

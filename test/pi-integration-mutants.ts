@@ -92,7 +92,7 @@ const mutants = [
 		file: "index.ts",
 		pattern: "a mid-run /model",
 		check: "a mid-run /model: /zip shows the selected model",
-		edit: (source: string) => rep(source, 'pi.on("model_select", (e) => zip.modelSelect(e.model));', ""),
+		edit: (source: string) => rep(source, 'pi.on("model_select", (e, ctx) => zip.modelSelect(e.model, ctx, e.source));', ""),
 	},
 	{
 		name: "narrative-effort-refusal-not-retried",

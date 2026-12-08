@@ -185,7 +185,7 @@ async function rig(setup: (sm: SessionManager) => void = populate, opts: RigOpts
 				const settings = { enabled: true, reserveTokens: 16_384, keepRecentTokens: opts.settings?.compaction?.keepRecentTokens ?? 20_000 };
 				const preparation = prepareCompaction(branch as Any, settings);
 				if (!preparation) throw new Error(branch[branch.length - 1]?.type === "compaction" ? "Already compacted" : "Nothing to compact (session too small)");
-				const result: Any = await runner.emit({ type: "session_before_compact", preparation, branchEntries: branch, reason: "manual", willRetry: false, signal: controller.signal } as Any);
+				const result: Any = await runner.emit({ type: "session_before_compact", preparation, branchEntries: branch, customInstructions: options?.customInstructions, reason: "manual", willRetry: false, signal: controller.signal } as Any);
 				if (result?.cancel) throw new Error("Compaction cancelled");
 				if (!result?.compaction) throw new Error("rig: Pi would write its own summary with the model here");
 				if (controller.signal.aborted) throw new Error("Compaction cancelled");
@@ -427,6 +427,42 @@ describe("model-switch checkpoints through Pi hooks", () => {
 			await r.prompt();
 			expect((await r.request()).some((m: Any) => m.role === "compactionSummary" && m.summary === c.summary)).toBe(true);
 			expect(r.abortsInRun.n).toBe(0);
+		} finally { await r.shutdown(); }
+	});
+
+	for (const state of ["missing", "running", "ready"] as const) test(`idle switch below Pi's threshold: ${state} summary is applied before the first small-model request`, async () => {
+		defaults();
+		const r = await rig(setup, { native: true, latencyMs: 80 });
+		try {
+			if (state === "missing") {
+				await r.request();
+				expect(r.narrativeCalls).toHaveLength(0); // below the 1M model's 400K pressure threshold
+			} else {
+				await atThreshold(r, state === "ready");
+				if (state === "running") expect(r.zip.bg).not.toBeNull();
+				else expect(r.zip.mine.some((a: Any) => a.cut?.llmOk)).toBe(true);
+			}
+			const failed = { ...asst([], "error"), errorMessage: "429 quota exhausted" };
+			await r.runner.emit({ type: "message_end", message: failed } as Any);
+			await r.runner.emit({ type: "agent_end", messages: [failed] } as Any);
+			await switchTo(r, 272_000);
+			const before = r.sm.getBranch();
+			expect(estimateProjectedContextTokens(r.sm.buildSessionProjection(), before).tokens).toBeLessThan(272_000 - 16_384);
+			await threshold(r); // Pi does not call session_before_compact here
+			expect(r.sm.getBranch().some((e: Any) => e.type === "compaction")).toBe(false);
+			const decisions: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+			r.zip.ledger = (rec: Any) => { decisions.push(rec); ledger(rec); };
+			await r.prompt("continue", { afterInput: () => expect(r.narrativeCalls).toHaveLength(1) }); // wait/reuse, no duplicate summary
+			sendPrompt(r.sm, "continue");
+			const sent = await r.request();
+			expect(r.abortsInRun.n, JSON.stringify(decisions.filter(d => d.type.includes("error") || d.type.includes("switch")))).toBe(0);
+			const comp = r.sm.getBranch().find((e: Any) => e.type === "compaction");
+			expect(comp?.details).toMatchObject({ by: "pi-zip", door: "model-switch" });
+			expect(sent.some((m: Any) => m.role === "compactionSummary" && m.summary === comp?.summary)).toBe(true);
+			expect(sent.at(-1)).toMatchObject({ role: "user", content: "continue" });
+			expect(JSON.stringify(sent)).toContain("keep this exact suffix");
+			expect(r.sm.getBranch().slice(0, before.length)).toEqual(before); // append only
+			if (state === "missing") expect(r.narrativeModels[0].id).toBe("small-272000"); // quota-failed model is not retried
 		} finally { await r.shutdown(); }
 	});
 
@@ -822,6 +858,111 @@ describe("model-switch checkpoints through Pi hooks", () => {
 			expect(sends).toBe(0);
 			expect(r.abortsInRun.n).toBe(1);
 			expect(r.zip.lastModelKey).toBe("p/m"); // an aborted preflight is not a request to the smaller model
+		} finally { await r.shutdown(); }
+	});
+
+	test("idle model_select (set) into a 1M model with denser tokenization starts summary immediately before the next prompt", async () => {
+		defaults();
+		const neon: Any = { ...MODEL, provider: "google", id: "neon", contextWindow: 1_000_000 };
+		const opus: Any = { ...MODEL, provider: "anthropic", id: "opus", contextWindow: 1_000_000 };
+		const r = await rig((sm: SessionManager) => {
+			// Earlier Opus turn calibrates Opus's tokenizer scale (~1.6x chars/4), then Neon turns stay below 400K on Neon (~320K)
+			// while exceeding 400K (~480K) in Opus's token scale, still well inside Opus's 1M compaction room (~975K).
+			sm.appendMessage(user("early opus turn"));
+			sm.appendMessage({ ...asst([{ type: "text", text: "alpha ".repeat(40_000) }]), provider: opus.provider, model: opus.id,
+				usage: { ...usage, input: 100, cacheWrite: 96_000, totalTokens: 96_100 } });
+			for (let i = 1; i <= 4; i++) {
+				sm.appendMessage(user(`neon turn ${i}`));
+				const text = i <= 2 ? "beta ".repeat(85_000) : `short neon reply ${i}`;
+				const ctx = i <= 2 ? 170_000 * i : 350_000;
+				sm.appendMessage({ ...asst([{ type: "text", text }]), provider: neon.provider, model: neon.id,
+					usage: { ...usage, input: 1000, cacheRead: ctx - 1000, totalTokens: ctx } });
+			}
+		}, { model: neon, tui: true, native: true });
+		try {
+			await r.request();
+			await r.settle(); // settled on Neon (~350K < 400K threshold): no summary started
+			expect(r.narrativeCalls).toHaveLength(0);
+			expect(r.zip.bg).toBeNull();
+
+			// Idle /model switch to Opus (same 1M window, denser tokenizer pushes view >= 400K): starts summary immediately.
+			r.setModel(opus);
+			await r.runner.emit({ type: "model_select", model: opus, previousModel: neon, source: "set" });
+			expect(r.zip.bg, "model_select should start a background summary for Opus").not.toBeNull();
+			await r.zip.bg.promise;
+			expect(r.narrativeCalls).toHaveLength(1);
+			expect(r.narrativeModels[0].id).toBe("opus");
+
+			// Next prompt picks up the READY summary before the first Opus request — no double-write, no second summary call.
+			await r.prompt("review on opus");
+			sendPrompt(r.sm, "review on opus");
+			const sent = await r.request();
+			expect(sent.some((m: Any) => m.role === "compactionSummary")).toBe(true);
+			expect(r.narrativeCalls).toHaveLength(1);
+		} finally { await r.shutdown(); }
+	});
+
+	test("idle model_select debounces cycling and never starts on restore", async () => {
+		defaults();
+		const neon: Any = { ...MODEL, provider: "google", id: "neon", contextWindow: 1_000_000 };
+		const opus: Any = { ...MODEL, provider: "anthropic", id: "opus", contextWindow: 1_000_000 };
+		const r = await rig((sm: SessionManager) => {
+			sm.appendMessage(user("early opus turn"));
+			sm.appendMessage({ ...asst([{ type: "text", text: "alpha ".repeat(40_000) }]), provider: opus.provider, model: opus.id,
+				usage: { ...usage, input: 100, cacheWrite: 96_000, totalTokens: 96_100 } });
+			for (let i = 1; i <= 4; i++) {
+				sm.appendMessage(user(`neon turn ${i}`));
+				const text = i <= 2 ? "beta ".repeat(85_000) : `short neon reply ${i}`;
+				const ctx = i <= 2 ? 170_000 * i : 350_000;
+				sm.appendMessage({ ...asst([{ type: "text", text }]), provider: neon.provider, model: neon.id,
+					usage: { ...usage, input: 1000, cacheRead: ctx - 1000, totalTokens: ctx } });
+			}
+		}, { model: neon, tui: true });
+		try {
+			await r.request();
+			await r.settle();
+			expect(r.narrativeCalls).toHaveLength(0);
+
+			// Restore never starts an immediate summary call.
+			r.setModel(opus);
+			await r.runner.emit({ type: "model_select", model: opus, previousModel: neon, source: "restore" });
+			expect(r.zip.bg).toBeNull();
+			expect(r.narrativeCalls).toHaveLength(0);
+
+			// Rapid Ctrl+P cycling through Opus back to Neon cancels the pending cycle debounce without firing a call on Opus.
+			const realSet = globalThis.setTimeout;
+			const scheduled: { handle: Any; fn: () => void; ms: number }[] = [];
+			(globalThis as Any).setTimeout = (fn: () => void, ms: number) => {
+				const handle = realSet(fn, ms);
+				scheduled.push({ handle, fn, ms });
+				return handle;
+			};
+			try {
+				await r.runner.emit({ type: "model_select", model: opus, previousModel: neon, source: "cycle" });
+				expect(r.zip.bg).toBeNull();
+				expect(r.zip.timer).not.toBeNull();
+				const staleOpus = scheduled.at(-1)!;
+				expect(staleOpus.ms).toBe(1500);
+				r.setModel(neon);
+				await r.runner.emit({ type: "model_select", model: neon, previousModel: opus, source: "cycle" });
+				clearTimeout(r.zip.timer);
+				staleOpus.fn(); // stale callback from the passed-through model must be ignored
+				expect(r.zip.bg).toBeNull();
+				expect(r.narrativeCalls).toHaveLength(0);
+
+				// Stopping on Opus via Ctrl+P starts the summary once the debounce elapses.
+				r.setModel(opus);
+				await r.runner.emit({ type: "model_select", model: opus, previousModel: neon, source: "cycle" });
+				const activeOpus = scheduled.at(-1)!;
+				clearTimeout(r.zip.timer);
+				activeOpus.fn();
+				expect(r.zip.bg).not.toBeNull();
+				await r.zip.bg.promise;
+				expect(r.narrativeCalls).toHaveLength(1);
+				expect(r.narrativeModels[0].id).toBe("opus");
+			} finally {
+				globalThis.setTimeout = realSet;
+			}
 		} finally { await r.shutdown(); }
 	});
 });
