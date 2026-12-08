@@ -14,7 +14,8 @@ export interface RequestMemory {
 	injected(chars: number, at: number, kind?: "pending" | "final"): void;
 	reinjected(): void;
 	cancelRetrieval(): void;
-	awaitNote?(ctx: Any, signal?: AbortSignal): Promise<string | null>;
+	awaitNote?(ctx: Any, signal?: AbortSignal, toolCallId?: string): Promise<string | null>;
+	query?(ctx: Any, question: string, signal?: AbortSignal, toolCallId?: string): Promise<{ text: string; found: boolean; cited: string[]; isError?: boolean }>;
 }
 
 interface NoteHost {

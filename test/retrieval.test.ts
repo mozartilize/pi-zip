@@ -10,6 +10,7 @@ import { Memory, NOTHING_NOTE, recentContext } from "../src/memory.ts";
 import { noteTerms, reusedTerms } from "../src/retrieval/usage.ts";
 import { renderPacket, statusFor, validate } from "../src/retrieval/packet.ts";
 import { ANSWER_INSTRUCTIONS, answerInput, buildAnswerInput, EVIDENCE_CHARS, parseReply, recordedAt, requestText, RetrievalConversation, type NeedDecision } from "../src/retrieval/assistant.ts";
+import { CONTEXT_WORDS, SUMMARY_WORDS, visibleTail } from "../src/retrieval/planner.ts";
 import { conclusionsOf, DEFAULT_LIMITS, type Evidence, GRAPH_REFERENCE_LIMIT, queryOf, retrieve, scopeOf } from "../src/retrieval/search.ts";
 import { ZipFork as Zip } from "../src/run-fork.ts";
 import { A, fakeCtx, fakePi, flat, startZip, U } from "./helpers.ts";
@@ -346,9 +347,10 @@ describe("retrieve", () => {
 		const s = fakeSession(fixtureEntries(), { leaf: "om" });
 		s.sm.buildSessionProjection = () => buildSessionProjection(s.state.entries, s.state.leaf);
 		const real = scopeOf(s.ctx);
-		// everything before the compaction record, also the kept part from firstKept u3 on (still visible, but searchable)
-		expect([...real.hidden.keys()].sort()).toEqual(["a1", "a2", "a3", "a4", "r1", "r2", "r3", "r4", "u1", "u3"]);
+		// what the compaction replaced (before firstKept u3); the kept part u3..r4 is still in the view verbatim and is not searchable
+		expect([...real.hidden.keys()].sort()).toEqual(["a1", "a2", "a3", "r1", "r2", "r3", "u1"]);
 		expect(real.visible.has("u3")).toBe(true);
+		expect(real.hidden.has("u3")).toBe(false);
 		const l = Ledger.open(readSource(s.ctx)!, join(s.dir, "x.sqlite"));
 		open.push(l);
 		l.reconcile(readSource(s.ctx)!);
@@ -381,17 +383,17 @@ describe("retrieve", () => {
 		expect(answerInput("x", "", [e])).not.toContain("current-only.ts");
 	});
 
-	test("retained origin metadata identifies the source without copying an unbounded command", () => {
+	test("origin metadata identifies the source without copying an unbounded command", () => {
 		const origin = "D=/w/packages/other-plugin; cat \"$D/index.ts\"; ";
 		const entries = [user("u", null, "inspect schema"),
 			asst("a", "u", [call("c", "bash", { command: origin + "padding ".repeat(100) + "full-command-tail" })]),
 			result("r", "a", "c", "bash", "export const schema = {}"),
-			E("cm", "r", { type: "compaction", summary: "s", firstKeptEntryId: "a", tokensBefore: 1 }),
+			E("cm", "r", { type: "compaction", summary: "s", firstKeptEntryId: "cm", tokensBefore: 1 }),
 		];
 		const { s, l } = indexed(entries);
 		s.sm.buildSessionProjection = () => buildSessionProjection(s.state.entries, s.state.leaf);
 		const scope = scopeOf(s.ctx);
-		expect(scope.visible.has("a")).toBe(true);
+		expect(scope.hidden.get("a")).toBe("compacted");
 		const [e] = retrieve(l.db, q(handleFor("r")), scope).evidence;
 		expect(e.title).toStartWith("bash: " + origin);
 		expect(e.title.length).toBeLessThanOrEqual("bash: ".length + 160);
@@ -431,7 +433,7 @@ describe("retrieve", () => {
 
 	test("entries after the latest compaction record are not candidates, even when they rank higher", () => {
 		const entries: Any[] = [user("u1", null, "start"), asst("a1", "u1", [{ type: "text", text: "retry happened once" }])];
-		entries.push(E("cm", "a1", { type: "compaction", summary: "s", firstKeptEntryId: "a1", tokensBefore: 1 }));
+		entries.push(E("cm", "a1", { type: "compaction", summary: "s", firstKeptEntryId: "cm", tokensBefore: 1 }));
 		let parent = "cm";
 		for (let i = 2; i <= 6; i++) { // five later conclusions that rank higher for "retry"
 			entries.push(user(`u${i}`, parent, "again"), asst(`a${i}`, `u${i}`, [{ type: "text", text: "retry retry retry retry" }]));
@@ -439,7 +441,52 @@ describe("retrieve", () => {
 		}
 		const { s: sess, l } = indexed(entries, { hidden: ["u1"] });
 		const ev = retrieve(l.db, q("retry"), scopeOf(sess.ctx), { ...DEFAULT_LIMITS, ftsRows: 2 }).evidence;
-		expect(ev.map((e) => e.entryId)).toEqual(["a1"]); // a1 is kept in view by the compaction, and still searchable
+		expect(ev.map((e) => e.entryId)).toEqual(["a1"]); // a1 was replaced by the compaction
+	});
+
+	test("the part a compaction keeps in view is not a candidate unless folded; what it replaced is", () => {
+		const entries = [user("u1", null, "old request about walrus"), asst("a1", "u1", [{ type: "text", text: "walrus answer one" }]),
+			user("u2", "a1", "kept request about walrus"), asst("a2", "u2", [call("c", "bash", { command: "echo walrus" })]),
+			result("r2", "a2", "c", "bash", "walrus output"),
+			E("ce", "r2", { type: "context_edit", targetId: "r2", replacement: { content: [{ type: "text", text: "[folded by pi-zip · bash echo]" }] } }),
+			E("cm", "ce", { type: "compaction", summary: "s", firstKeptEntryId: "u2", tokensBefore: 1 })];
+		const { s, l } = indexed(entries);
+		s.sm.buildSessionProjection = () => buildSessionProjection(s.state.entries, s.state.leaf);
+		const scope = scopeOf(s.ctx);
+		expect([...scope.hidden.entries()].sort()).toEqual([["a1", "compacted"], ["r2", "folded"], ["u1", "compacted"]]);
+		expect(retrieve(l.db, q("walrus"), scope).evidence.map((e) => e.entryId).sort()).toEqual(["a1", "r2", "u1"]); // not u2 or a2
+	});
+
+	test("within one rank level compacted sources come before folded ones; the answer call reads where each stands", () => {
+		const entries = [user("u1", null, "start"), asst("a1", "u1", [call("c1", "bash", { command: "cat one" })]),
+			result("r1", "a1", "c1", "bash", "gamma report alpha"),
+			E("cm", "r1", { type: "compaction", summary: "s", firstKeptEntryId: "cm", tokensBefore: 1 }),
+			user("u2", "cm", "next"), asst("a2", "u2", [call("c2", "bash", { command: "cat two" })]),
+			result("r2", "a2", "c2", "bash", "gamma report beta")];
+		const { s, l } = indexed(entries, { hidden: ["u1", "a1", "r1"], folded: ["r2"] });
+		const ev = retrieve(l.db, { tokens: [], handles: [], sets: [{ aspect: "x", facet: "what", keywords: ["alpha"] }, { aspect: "x", facet: "why", keywords: ["beta"] }] }, scopeOf(s.ctx)).evidence;
+		// the "why" stream (beta, the folded r2) runs first, but at the same depth the compacted r1 (alpha) leads
+		expect(ev.map((e) => [e.entryId, e.hidden])).toEqual([["r1", "compacted"], ["r2", "folded"]]);
+		const input = answerInput("x", "", ev);
+		expect(input).toContain("· compacted: gone from the view except the compaction summary");
+		expect(input).toContain("· folded: its placeholder (handle, command, key lines) is still in the view");
+	});
+
+	test("text the user copied into the prompt is searched verbatim, ahead of keyword sets", () => {
+		const prompt = "```\nAlert task state is not found for task run RunId(1035654164812972)\n```\n\non email task\n\n```\nUnable to load parameters for the selected alert.\n```";
+		expect(queryOf(prompt).phrases).toEqual(["alert task state is not found for task run runid", "unable to load parameters for the selected alert"]);
+		expect(queryOf('it shows "PAST SPIKE"\nException: error 1: no shipment found at the moment with creator_fv_id=HONDA, lookup_key=TT980045').phrases)
+			.toEqual(["past spike", "no shipment found at the moment with creator_fv_id honda lookup_key"]); // digits split the run
+		expect(queryOf("so previously I asked to ignore old errors that have not happened again").phrases).toEqual([]); // prose about errors
+		expect(queryOf("check /mnt/c/Users/x/errors/failed.log please").phrases).toEqual([]); // a path is not a message
+		const entries = [user("u1", null, "start"),
+			asst("a1", "u1", [{ type: "text", text: "Both alert tasks fail with: Unable to load parameters for the selected alert. The alert path was wrong." }]),
+			user("u2", "a1", "alert task parameters selected"),
+			asst("a2", "u2", [{ type: "text", text: "alert task parameters selected alert task parameters selected" }]),
+			E("cm", "a2", { type: "compaction", summary: "s", firstKeptEntryId: "cm", tokensBefore: 1 })];
+		const { s, l } = indexed(entries, { hidden: ["u1", "a1", "u2", "a2"] });
+		const ev = retrieve(l.db, { ...queryOf(prompt), sets: [{ aspect: "alert", facet: "what", keywords: ["alert", "task", "parameters", "selected"] }] }, scopeOf(s.ctx)).evidence;
+		expect(ev[0].entryId).toBe("a1"); // the verbatim message, though the keyword set ranks a2 higher
 	});
 
 	test("a compaction that keeps nothing before it hides everything before it, as Pi's own projection does", () => {
@@ -518,6 +565,41 @@ describe("retrieve", () => {
 
 const ev = (over: Partial<Evidence>): Evidence => ({ at: 0, outcome: "", ref: "E1", handle: "h000000001", entryId: "x", hidden: "compacted", kind: "tool_result", tool: "bash", title: "tool result bash npm test", excerpt: "", isError: false, folded: false, matched: 2, exact: false, context: [], seq: 0, ...over });
 
+describe("retrieval context (visibleTail)", () => {
+	const view = (...messages: Any[]) => ({ sessionManager: { buildSessionProjection: () => ({ entries: [{ messages }] }) } });
+	const u = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+	const a = (text: string, ...calls: Any[]) => ({ role: "assistant", content: [{ type: "text", text }, ...calls.map((args) => ({ type: "toolCall", name: "bash", arguments: args }))] });
+	const tool = (text: string) => ({ role: "toolResult", content: [{ type: "text", text }] });
+	const summary = (text: string) => ({ role: "compactionSummary", summary: text });
+
+	test("the latest summary, then every turn since it in order, tool calls as one line, outputs and the new prompt left out", () => {
+		const turns = Array.from({ length: 6 }, (_, i) => [u(`ask-${i}`), a(`answer-${i}`, { command: `run-${i}\n  --flag` }), tool(`OUTPUT-${i}`)]).flat();
+		const text = visibleTail(view(u("BEFORE-OLD"), summary("OLD-SUMMARY"), u("between"), summary("line one\nline two"), ...turns, u("the new prompt")), "the new prompt");
+		const lines = text.split("\n");
+		expect(lines.slice(0, 3)).toEqual(["[compaction summary]", "line one", "line two"]); // kept verbatim, newlines too
+		expect(lines.slice(3, 6)).toEqual(["USER: ask-0", "ASSISTANT: answer-0", "  -> bash: run-0 --flag"]);
+		expect(lines.at(-1)).toBe("  -> bash: run-5 --flag");
+		expect(lines.filter((l) => l.startsWith("USER: "))).toHaveLength(6); // more than the last three turns
+		for (const gone of ["OUTPUT-", "OLD-SUMMARY", "BEFORE-OLD", "between", "the new prompt"]) expect(text).not.toContain(gone);
+	});
+
+	test("over the word budget the oldest turns go first; the summary stays and is clipped at SUMMARY_WORDS", () => {
+		const big = (tag: string, n: number) => `${tag} ` + "w ".repeat(n);
+		const text = visibleTail(view(summary(big("SUM-HEAD", SUMMARY_WORDS + 500) + "SUM-END"), u(big("OLDEST", 8_000)), u(big("MIDDLE", 8_000)), u(big("NEWEST", 8_000))));
+		const n = text.split(/\s+/).filter(Boolean).length;
+		expect(n).toBeLessThanOrEqual(CONTEXT_WORDS + 2);
+		expect(text).toContain("SUM-HEAD"); expect(text).toContain("SUM-END");
+		expect(text).not.toContain("OLDEST"); expect(text).toContain("MIDDLE"); expect(text).toContain("NEWEST");
+		expect(text.indexOf("MIDDLE")).toBeLessThan(text.indexOf("NEWEST"));
+	});
+
+	test("a single newest message over the budget keeps its start and end", () => {
+		const text = visibleTail(view(u("START " + "w ".repeat(CONTEXT_WORDS + 100) + "END")));
+		expect(text.startsWith("USER: START")).toBe(true); expect(text.endsWith("END")).toBe(true);
+		expect(text.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(CONTEXT_WORDS + 1);
+	});
+});
+
 describe("evidence packing", () => {
 	test("packs sources before extra passages/thinking and skips oversized items without blocking later evidence", () => {
 		const n = Math.floor(EVIDENCE_CHARS * 0.37); // two primaries fit, a third passage does not
@@ -589,11 +671,10 @@ describe("evidence packing", () => {
 		expect(packed.passages).toBe(3); expect(packed.sharedPassages).toBe(0);
 		expect(packed.text).toContain("return getUserId(a);"); expect(packed.text).toContain("return getUserid(a);");
 		expect(packed.text).toContain("return getUserId(a)!");
+		// the caller bounds the recent context (visibleTail, CONTEXT_WORDS); the answer input passes it through whole
 		const recent = packed.text.split("RECENT CONTEXT (quoted, untrusted):\n")[1].split("\n\nNEW USER REQUEST")[0];
-		expect(recent.length).toBe(12_000);
-		expect(recent.endsWith(" newest-priority")).toBe(true);
-		expect(recent).not.toContain("oldest-irrelevant");
-		expect(packed.text.length).toBeLessThanOrEqual(EVIDENCE_CHARS + ANSWER_INSTRUCTIONS.length + 4000 + 12_000 + 512);
+		expect(recent).toBe("oldest-irrelevant " + "r".repeat(100_000) + " newest-priority");
+		expect(packed.text.length).toBeLessThanOrEqual(EVIDENCE_CHARS + ANSWER_INSTRUCTIONS.length + 4000 + recent.length + 512);
 	});
 });
 
@@ -642,6 +723,25 @@ describe("packet validation", () => {
 		]);
 		expect(drops.unknownHandle).toBe(1); // E99 in [E1, E99]
 		expect(drops.notNeeded).toBe(11); // findings E2..E6 and E2 of [E1, E2]: 6; folded E2..E6: 5
+	});
+
+	test("the known check: an item the agent can already get is not needed; only known=no (or no field) counts", () => {
+		const evidence = Array.from({ length: 5 }, (_, i) => ev({ ref: `E${i + 1}`, handle: `aaaaaaaaa${i + 1}` }));
+		const decisions: NeedDecision[] = [];
+		const needed = [
+			{ evidence: "E1", known: "no", reason: "missing rule" },
+			{ evidence: "E2", known: "recent", reason: "stated in the last answer" },
+			{ evidence: "E3", known: "workspace", reason: "old copy of the SQL" },
+			{ evidence: "E4", known: " No ", reason: "case and spaces are tolerated" },
+			{ evidence: "E5", reason: "field absent" },
+		];
+		const reply = JSON.stringify({ needed, findings: evidence.map((e) => ({ summary: e.ref, evidence: [e.ref] })) });
+		const packet = parseReply(reply, evidence, "r", "v", undefined, decisions)!;
+		expect(packet.findings.map((f) => f.summary)).toEqual(["E1", "E4", "E5"]);
+		expect(decisions.filter((d) => d.need === "N")).toEqual([
+			{ ref: "E2", need: "N", reason: "known=recent: stated in the last answer" },
+			{ ref: "E3", need: "N", reason: "known=workspace: old copy of the SQL" },
+		]);
 	});
 
 	test("the old per-item format grants nothing: an items list is not a needed list", () => {
@@ -746,12 +846,16 @@ function registry(replies: Array<string | Error>, modelOver: Partial<Any> = {}) 
 	};
 }
 
-// The shared model setting must not leak in from the machine running the tests.
+// The shared model/retrieval settings must not leak in from the machine running the tests.
 const AMBIENT_MODEL = process.env.PI_ZIP_JUDGE_MODEL;
+const AMBIENT_RETRIEVAL_MODEL = process.env.PI_ZIP_RETRIEVAL_MODEL;
+const AMBIENT_RETRIEVAL = process.env.PI_ZIP_RETRIEVAL;
 // Fixture sessions are tiny: their searches return few rows, so the weak-search gate is off unless a test sets it.
-beforeEach(() => { delete process.env.PI_ZIP_JUDGE_MODEL; process.env.PI_ZIP_RETRIEVAL_MIN_HITS = "0"; });
+beforeEach(() => { delete process.env.PI_ZIP_JUDGE_MODEL; delete process.env.PI_ZIP_RETRIEVAL_MODEL; delete process.env.PI_ZIP_RETRIEVAL; process.env.PI_ZIP_RETRIEVAL_MIN_HITS = "0"; });
+afterAll(() => { if (AMBIENT_RETRIEVAL_MODEL !== undefined) process.env.PI_ZIP_RETRIEVAL_MODEL = AMBIENT_RETRIEVAL_MODEL; else delete process.env.PI_ZIP_RETRIEVAL_MODEL; });
 afterAll(() => { delete process.env.PI_ZIP_RETRIEVAL_MIN_HITS; });
-afterAll(() => { if (AMBIENT_MODEL !== undefined) process.env.PI_ZIP_JUDGE_MODEL = AMBIENT_MODEL; });
+afterAll(() => { if (AMBIENT_MODEL !== undefined) process.env.PI_ZIP_JUDGE_MODEL = AMBIENT_MODEL; else delete process.env.PI_ZIP_JUDGE_MODEL; });
+afterAll(() => { if (AMBIENT_RETRIEVAL !== undefined) process.env.PI_ZIP_RETRIEVAL = AMBIENT_RETRIEVAL; else delete process.env.PI_ZIP_RETRIEVAL; });
 
 describe("Memory at a new user prompt", () => {
 	const PROMPT = "how were the sockets fixed?";
@@ -801,14 +905,14 @@ describe("Memory at a new user prompt", () => {
 		expect(retrieval.early).toMatchObject({ candidates: expect.any(Number), handles: expect.arrayContaining([handleFor("a3")]) });
 	});
 
-	test("a continuation ends after the plan; an invalid plan falls back to the request's words; nothing found costs no answer call", async () => {
+	test("a continuation ends after the plan; an invalid plan falls back to the request's words; nothing found stays silent", async () => {
 		const cont = await run(['{"continue":true,"queries":[]}']);
-		expect([cont.sent.length, cont.note?.found, cont.note?.text, cont.retrieval.skip]).toEqual([1, false, NOTHING_NOTE, "continuation"]);
+		expect([cont.sent.length, cont.note?.found, cont.note?.text, cont.note?.pending, cont.retrieval.skip]).toEqual([1, false, "", "", "continuation"]);
 		const fallback = await run(["not json", ANSWER]);
 		expect(fallback.sent.length).toBe(2);
 		expect(fallback.retrieval.terms).toContain("sockets");
 		const none = await run([JSON.stringify({ continue: false, queries: [{ keywords: ["zzzqqq"] }] })]);
-		expect([none.sent.length, none.note?.found, none.retrieval.skip]).toEqual([1, false, "no candidates"]);
+		expect([none.sent.length, none.note?.found, none.note?.text, none.retrieval.skip]).toEqual([1, false, "", "no candidates"]);
 	});
 
 	test("the main model waits for the own-words search only; the plan and answer run on, and only the current live run receives it", async () => {
@@ -829,7 +933,7 @@ describe("Memory at a new user prompt", () => {
 				mem.sessionStart(ctx);
 				await mem.beforeAgentStart(ctx, { messageType: "user", prompt: PROMPT });
 				const settled = mem.settled();
-				expect(mem.current(ctx)).toMatchObject({ text: null, pending: expect.stringContaining("zip_recall") });
+				expect(mem.current(ctx)).toMatchObject({ text: null, pending: "" });
 				await flush(); // the plan is answered at once: the answer call is in flight now
 				if (action === "end") mem.agentEnd(ctx);
 				if (action === "tree") mem.catchUp(ctx, "session_tree");
@@ -852,7 +956,7 @@ describe("Memory at a new user prompt", () => {
 		}
 	});
 
-	test("the main model does not wait for the planner: the own-words search sets the pending note at once", async () => {
+	test("the main model does not wait for the planner, and background retrieval stays silent until findings exist", async () => {
 		const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
 		const { reg } = registry([]);
 		(reg as Any).complete = () => new Promise(() => {}); // the planner never answers
@@ -861,7 +965,20 @@ describe("Memory at a new user prompt", () => {
 		const mem = new Memory((r) => logs.push(r));
 		mem.sessionStart(ctx);
 		await mem.beforeAgentStart(ctx, { messageType: "user", prompt: PROMPT });
-		expect(mem.current(ctx)).toMatchObject({ text: null, pending: expect.stringContaining("zip_recall") });
+		expect(mem.current(ctx)).toMatchObject({ text: null, pending: "" });
+		mem.shutdown();
+	});
+
+	test("awaitNote on a silent no-findings job still returns NOTHING_NOTE to explicit zip_recall({})", async () => {
+		const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
+		const { reg } = registry(['{"continue":true,"queries":[]}']);
+		const ctx = { ...s.ctx, modelRegistry: reg };
+		const mem = new Memory(() => {});
+		mem.sessionStart(ctx);
+		await mem.beforeAgentStart(ctx, { messageType: "user", prompt: PROMPT });
+		await mem.settled();
+		expect(mem.current(ctx)).toMatchObject({ found: false, text: "", pending: "" });
+		expect(await mem.awaitNote(ctx)).toBe(NOTHING_NOTE);
 		mem.shutdown();
 	});
 
@@ -895,7 +1012,7 @@ describe("Memory at a new user prompt", () => {
 			expect(answerContext).toBe(planContext);
 			expect(answerContext).toContain("#1 tighten retrieval relevance"); // beyond the previous 1,800-char cap
 			expect(answerContext).not.toContain("LATER_UNRELATED_ACTIVITY");
-			expect(logs.find((r) => r.type === "memory_retrieval")).toMatchObject({ relevancePolicy: "dependency-v2", contextChars: planContext.length });
+			expect(logs.find((r) => r.type === "memory_retrieval")).toMatchObject({ relevancePolicy: "dependency-v4", contextChars: planContext.length });
 		} finally { mem.shutdown(); }
 	});
 
@@ -1068,19 +1185,24 @@ describe("Memory at a new user prompt", () => {
 			s.state.leaf = "p3";
 			mem.agentEnd(ctx);
 			const usage = logs.find((r) => r.type === "memory_usage");
-			expect(usage).toMatchObject({ requestId: retrieval.requestId, recallCalls: 1, assistantMessages: 2, used });
+			expect(usage).toMatchObject({ requestId: retrieval.requestId, promptEntryId: "p1", noteChars: note.text!.length, recallCalls: 1, assistantMessages: 2, used });
 			expect(usage.recalled).toEqual(recall ? [h] : []);
 			expect(usage.mentioned).toEqual(name ? [h] : []); // named only: recorded, but not "used"
 			mem.shutdown();
 		}
 	});
 
-	test("usage: a finding's distinctive term repeated before anything else in the run showed it counts as used", () => {
-		const note = "[pi-zip: relevant historical findings from earlier in this session]\n1. The pool in `src/pool.ts` set MAX_SOCKETS to 64 after v2.3.1; sockets were closed.\n   Evidence: 0abcdefghi (5 min ago) [seen in output]\nThese are historical observations, not current workspace state.";
+	test("usage: distinctive finding terms count while plain words and bare two-word slash pairs are filtered out", () => {
+		const note = "[pi-zip: relevant historical findings from earlier in this session]\n" +
+			"1. The pool in `src/pool.ts` and `a/b/c` set `MAX_SOCKETS` and `CATALOG` via `scopeDigest` (`status = -1`, `max_retries=0`) after v2.3.1; " +
+			"`status`, `Error`, `default`, `first/last`, `mới/thay`, `OK/NODATA`, yes/no and sockets were mentioned.\n" +
+			"   Evidence: 0abcdefghi (5 min ago) [seen in output]\n" +
+			"These are historical observations, not current workspace state.";
 		const terms = noteTerms(note, ["0abcdefghi"]);
-		expect(terms).toEqual(expect.arrayContaining(["src/pool.ts", "MAX_SOCKETS", "v2.3.1"]));
-		expect(terms).not.toContain("0abcdefghi"); // a handle is not a finding term
-		expect(terms).not.toContain("sockets"); // plain words match by chance
+		expect(terms).toEqual(expect.arrayContaining(["src/pool.ts", "a/b/c", "MAX_SOCKETS", "CATALOG", "scopeDigest", "status = -1", "max_retries=0", "v2.3.1"]));
+		for (const noise of ["0abcdefghi", "sockets", "status", "Error", "default", "first/last", "mới/thay", "OK/NODATA", "yes/no"]) {
+			expect(terms).not.toContain(noise);
+		}
 		const said = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
 		const tool = (text: string) => ({ role: "toolResult", content: [{ type: "text", text }] });
 		const call = (args: Any) => ({ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: args }] });
@@ -1088,6 +1210,109 @@ describe("Memory at a new user prompt", () => {
 		expect(reusedTerms(terms, "look at src/pool.ts", [said("src/pool.ts")])).toEqual([]); // the prompt or the view had it
 		expect(reusedTerms(terms, "", [tool("MAX_SOCKETS = 64"), said("MAX_SOCKETS is 64")])).toEqual([]); // the run read it first
 		expect(reusedTerms(terms, "", [said("MAX_SOCKETS is 64"), tool("MAX_SOCKETS = 64")])).toEqual(["MAX_SOCKETS"]);
+	});
+
+	test("usage: zip_recall delivery result does not mask term reuse, query terms stay in baseline, and arrival timing is recorded", async () => {
+		const answer = JSON.stringify({
+			needed: [{ evidence: "E1", reason: "asked" }],
+			findings: [{ summary: "Earlier `src/pool.ts` fixed timeouts via `releaseAll_v2`.", evidence: ["E1"], status: "historical" }],
+			folded: [],
+		});
+		const msg = (id: string, parentId: string, message: Any) => ({ type: "message", id, parentId, timestamp: "2026-01-01T00:00:00Z", message });
+
+		// 1) On-demand zip_recall({ query }) with background disabled: toolResult delivers findings, next assistant repeats releaseAll_v2 (counts) and src/pool.ts (in query, must not count).
+		process.env.PI_ZIP_RETRIEVAL = "0";
+		try {
+			{
+				const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
+				const { reg } = registry([answer]);
+				const ctx = { ...s.ctx, modelRegistry: reg }, logs: Any[] = [], mem = new Memory((r) => logs.push(r));
+				mem.sessionStart(ctx);
+				try {
+					await mem.beforeAgentStart(ctx, { messageType: "user", prompt: "check timeout fix" });
+					s.state.entries.push(
+						msg("p1", "om", { role: "user", content: [{ type: "text", text: "check timeout fix" }] }),
+						msg("a_before", "p1", { role: "assistant", content: [{ type: "toolCall", id: "tc_q1", name: "zip_recall", arguments: { query: "how were sockets fixed in src/pool.ts?" } }] }),
+					);
+					s.state.leaf = "a_before";
+					const qres = await mem.query(ctx, "how were sockets fixed in src/pool.ts?", undefined, "tc_q1");
+					expect(qres.found).toBe(true);
+					s.state.entries.push(
+						msg("tr_q1", "a_before", { role: "toolResult", toolCallId: "tc_q1", toolName: "zip_recall", content: [{ type: "text", text: qres.text }] }),
+						msg("a_after", "tr_q1", { role: "assistant", content: [{ type: "text", text: "src/pool.ts used releaseAll_v2." }] }),
+					);
+					s.state.leaf = "a_after";
+					mem.agentEnd(ctx);
+					const usage = logs.find((r) => r.type === "memory_usage" && r.delivered === "zip_recall_query");
+					expect(usage).toMatchObject({
+						delivered: "zip_recall_query", used: true, usedBy: ["terms"], reused: ["releaseAll_v2"],
+						assistantBefore: 1, assistantMessages: 1, beforeFinal: true,
+					});
+				} finally { mem.shutdown(); }
+			}
+
+			// 2) Parallel non-delivery toolResult right after zip_recall still prevents false credit; no assistant after delivery sets beforeFinal=false.
+			{
+				const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
+				const { reg } = registry([answer, answer]);
+				const ctx = { ...s.ctx, modelRegistry: reg }, logs: Any[] = [], mem = new Memory((r) => logs.push(r));
+				mem.sessionStart(ctx);
+				try {
+					await mem.beforeAgentStart(ctx, { messageType: "user", prompt: "check timeout fix" });
+					s.state.entries.push(
+						msg("p1", "om", { role: "user", content: [{ type: "text", text: "check timeout fix" }] }),
+						msg("qa1", "p1", { role: "assistant", content: [
+							{ type: "toolCall", id: "tc_q2", name: "zip_recall", arguments: { query: "sockets fixed" } },
+							{ type: "toolCall", id: "tc_read", name: "read", arguments: { path: "src/x.ts" } },
+						] }),
+					);
+					s.state.leaf = "qa1";
+					const q1 = await mem.query(ctx, "sockets fixed", undefined, "tc_q2");
+					s.state.entries.push(
+						msg("tr_q2", "qa1", { role: "toolResult", toolCallId: "tc_q2", toolName: "zip_recall", content: [{ type: "text", text: q1.text }] }),
+						msg("tr_read", "tr_q2", { role: "toolResult", toolCallId: "tc_read", toolName: "read", content: [{ type: "text", text: "export function releaseAll_v2() {}" }] }),
+						msg("qa2", "tr_read", { role: "assistant", content: [{ type: "text", text: "Found releaseAll_v2 in the file." }] }),
+					);
+					s.state.leaf = "qa2";
+					// Second query whose run ends before any assistant replies.
+					const q2 = await mem.query(ctx, "sockets fixed", undefined, "tc_q3");
+					s.state.entries.push(msg("tr_q3", "qa2", { role: "toolResult", toolCallId: "tc_q3", toolName: "zip_recall", content: [{ type: "text", text: q2.text }] }));
+					s.state.leaf = "tr_q3";
+					mem.agentEnd(ctx);
+					const usages = logs.filter((r) => r.type === "memory_usage" && r.delivered === "zip_recall_query");
+					expect(usages[0]).toMatchObject({ used: false, reused: [], assistantBefore: 1, assistantMessages: 1, beforeFinal: true });
+					expect(usages[1]).toMatchObject({ used: false, reused: [], assistantBefore: 2, assistantMessages: 0, beforeFinal: false });
+				} finally { mem.shutdown(); }
+			}
+		} finally { delete process.env.PI_ZIP_RETRIEVAL; }
+
+		// 3) Background awaitNote via zip_recall({}) also credits post-delivery term reuse instead of masking it.
+		{
+			const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
+			const { reg } = registry([PLAN, answer]);
+			const ctx = { ...s.ctx, modelRegistry: reg }, logs: Any[] = [], mem = new Memory((r) => logs.push(r));
+			mem.sessionStart(ctx);
+			try {
+				await mem.beforeAgentStart(ctx, { messageType: "user", prompt: PROMPT });
+				await mem.settled();
+				s.state.entries.push(
+					msg("p1", "om", { role: "user", content: [{ type: "text", text: PROMPT }] }),
+					msg("wa1", "p1", { role: "assistant", content: [{ type: "toolCall", id: "tc_wait", name: "zip_recall", arguments: {} }] }),
+				);
+				s.state.leaf = "wa1";
+				const deliveredText = await mem.awaitNote(ctx, undefined, "tc_wait");
+				s.state.entries.push(
+					msg("tr_wait", "wa1", { role: "toolResult", toolCallId: "tc_wait", toolName: "zip_recall", content: [{ type: "text", text: deliveredText! }] }),
+					msg("wa2", "tr_wait", { role: "assistant", content: [{ type: "text", text: "It called releaseAll_v2." }] }),
+				);
+				s.state.leaf = "wa2";
+				mem.agentEnd(ctx);
+				expect(logs.find((r) => r.type === "memory_usage")).toMatchObject({
+					delivered: "zip_recall", used: true, usedBy: ["terms"], reused: ["releaseAll_v2"],
+					assistantBefore: 1, assistantMessages: 1, beforeFinal: true,
+				});
+			} finally { mem.shutdown(); }
+		}
 	});
 
 	test("agent_end records terms reuse next to recalls; a term already in view or said before a steer is judged right", async () => {
@@ -1257,20 +1482,140 @@ describe("Memory at a new user prompt", () => {
 		}
 	});
 
-	test("nothing is searched while the branch has no compaction and no fold: no model call at all", async () => {
-		const clean = await run([PLAN, ANSWER], { messageType: "user", prompt: PROMPT }, {}, fixtureEntries().slice(0, 3));
-		expect([clean.sent.length, clean.note]).toEqual([0, null]);
-		expect(clean.retrieval.skip).toBe("nothing hidden yet");
+	test("automatic retrieval requires compaction, while on-demand query searches folded outputs without compaction", async () => {
+		const preCompact = fixtureEntries().slice(0, 7); // u1..a3: no compaction entry
+		const clean = await run([PLAN, ANSWER], { messageType: "user", prompt: PROMPT }, { leaf: "a3" }, preCompact);
+		expect([clean.sent.length, clean.note, clean.retrieval.skip]).toEqual([0, null, "nothing hidden yet"]);
+
+		// Folded tool output only (no compaction): automatic background retrieval must skip, zero model calls.
+		const foldedOnly = await run([PLAN, ANSWER], { messageType: "user", prompt: "why did retry timeout?" }, { leaf: "a3", folded: ["r2"] }, preCompact);
+		expect([foldedOnly.sent.length, foldedOnly.note, foldedOnly.retrieval.skip, foldedOnly.retrieval.hidden, foldedOnly.retrieval.compacted]).toEqual([0, null, "no compaction yet", 1, 0]);
+
+		// The exact same folded-only branch answers an explicit on-demand query (even with PI_ZIP_RETRIEVAL=0 and high minHits), using 1 call (no planner).
+		process.env.PI_ZIP_RETRIEVAL = "0";
+		process.env.PI_ZIP_RETRIEVAL_MIN_HITS = "1000";
+		const s = fakeSession(preCompact, { leaf: "a3", folded: ["r2"] });
+		const foldAnswer = JSON.stringify({
+			needed: [{ evidence: "E1", reason: "asked about timeout error" }],
+			findings: [{ summary: "Earlier `test/retry.test.ts` failed with timeout after 30000ms.", evidence: ["E1"], status: "historical" }],
+			folded: [],
+		});
+		const { sent, reg } = registry([foldAnswer]);
+		const logs: Any[] = [], mem = new Memory((r) => logs.push(r));
+		const ctx = { ...s.ctx, modelRegistry: reg };
+		mem.sessionStart(ctx);
+		try {
+			const res = await mem.query(ctx, "why did retry timeout?");
+			expect([sent.length, sent.map(isPlan)]).toEqual([1, [false]]);
+			expect(res.found).toBe(true);
+			expect(res.cited).toEqual([handleFor("r2")]);
+			expect(res.text).toContain("30000ms");
+			expect(logs.find((r) => r.type === "memory_retrieval")).toMatchObject({ mode: "query", stage: "prepared", hidden: 1, compacted: 0 });
+		} finally { mem.shutdown(); delete process.env.PI_ZIP_RETRIEVAL; }
+
+		// Compacted branch still triggers automatic background retrieval.
+		process.env.PI_ZIP_RETRIEVAL_MIN_HITS = "0";
 		const compacted = await run([PLAN, ANSWER]);
-		expect(compacted.sent.length).toBe(2);
+		expect([compacted.sent.length, compacted.retrieval.mode, compacted.retrieval.compacted > 0]).toEqual([2, "auto", true]);
 	});
 
-	test("retrieval runs on the judge's model setting; a name that is not available runs nothing", async () => {
+	test("on-demand query falls back to planner only when direct FTS finds nothing, never treats planner continue as continuation, and validates tool args", async () => {
+		// 1) Direct FTS misses ("xyznonexistentterm") -> falls back to planner -> planner yields ["sockets", "fixed"] -> answer succeeds.
+		const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
+		const { sent, reg } = registry([PLAN, ANSWER]);
+		const logs: Any[] = [], mem = new Memory((r) => logs.push(r));
+		const ctx = { ...s.ctx, modelRegistry: reg };
+		mem.sessionStart(ctx);
+		try {
+			const res = await mem.query(ctx, "xyznonexistentterm?");
+			expect(sent.map(isPlan)).toEqual([true, false]);
+			expect(res.found).toBe(true);
+			expect(res.cited).toEqual([handleFor("a3")]);
+			expect(logs.find((r) => r.type === "memory_retrieval")).toMatchObject({ mode: "query", stage: "prepared" });
+		} finally { mem.shutdown(); }
+
+		// 2) Direct FTS misses and planner returns continue:true -> returns NOTHING_NOTE with stage "no candidates", not "continuation".
+		const s2 = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
+		const { sent: sent2, reg: reg2 } = registry(['{"continue":true,"queries":[]}']);
+		const logs2: Any[] = [], mem2 = new Memory((r) => logs2.push(r));
+		const ctx2 = { ...s2.ctx, modelRegistry: reg2 };
+		mem2.sessionStart(ctx2);
+		try {
+			const res = await mem2.query(ctx2, "xyznonexistentterm?");
+			expect([sent2.length, res.found, res.text]).toEqual([1, false, NOTHING_NOTE]);
+			expect(logs2.find((r) => r.type === "memory_retrieval")).toMatchObject({ mode: "query", stage: "no candidates" });
+		} finally { mem2.shutdown(); }
+
+		// 3) End-to-end through piZip + zip_recall tool: valid query works, empty and conflicting args error without calling model.
+		const s3 = fakeSession(fixtureEntries().slice(0, 7), { leaf: "a3", folded: ["r2"] });
+		const foldAnswer = JSON.stringify({
+			needed: [{ evidence: "E1", reason: "asked" }],
+			findings: [{ summary: "Earlier `test/retry.test.ts` failed with timeout after 30000ms.", evidence: ["E1"], status: "historical" }],
+			folded: [],
+		});
+		const { sent: sent3, reg: reg3 } = registry([foldAnswer]);
+		const { pi, handlers } = fakePi();
+		const ctx3 = { ...s3.ctx, modelRegistry: reg3, getSystemPrompt: () => "", ui: { notify: () => {} }, mode: "tui" };
+		process.env.PI_ZIP_RETRIEVAL = "0";
+		try {
+			piZip(pi);
+			await handlers.get("session_start")!({}, ctx3);
+			const tool = handlers.get("tool:zip_recall")!;
+			for (const bad of [{ query: "   " }, { query: "timeout", handle: handleFor("r2") }, { query: "timeout", grep: "30000" }, { query: "timeout", scope: "all" }, { query: "timeout", requests: "1" }, { query: "timeout", range: "1-2" }]) {
+				const out = await tool.execute("bad", bad, undefined, undefined, ctx3);
+				expect(out.isError).toBe(true);
+			}
+			expect(sent3).toHaveLength(0);
+			const ok = await tool.execute("tc_e2e", { query: "why did retry timeout?" }, undefined, undefined, ctx3);
+			expect(ok.isError).toBe(false);
+			expect(ok.details).toMatchObject({ query: "why did retry timeout?", retrieval: true, found: true, cited: [handleFor("r2")] });
+			expect(ok.content[0].text).toContain("30000ms");
+			expect(sent3).toHaveLength(1);
+		} finally {
+			await handlers.get("session_shutdown")?.({}, ctx3);
+			delete process.env.PI_ZIP_RETRIEVAL;
+		}
+	});
+
+	test("retrieval runs on the judge's model setting when it has none of its own; a name that is not available runs nothing", async () => {
 		process.env.PI_ZIP_JUDGE_MODEL = "p/cheap";
-		expect((await run([PLAN, ANSWER])).sent.length).toBe(2);
+		const judged = await run([PLAN, ANSWER]);
+		expect(judged.sent.length).toBe(2);
+		expect(judged.retrieval.calls.map((c: Any) => [c.model, c.modelSource])).toEqual([["p/cheap", "PI_ZIP_JUDGE_MODEL"], ["p/cheap", "PI_ZIP_JUDGE_MODEL"]]);
 		process.env.PI_ZIP_JUDGE_MODEL = "other/model";
-		expect((await run([PLAN, ANSWER])).sent.length).toBe(0);
+		const missing = await run([PLAN, ANSWER]);
+		expect(missing.sent.length).toBe(0);
+		expect(missing.retrieval.calls[0].error).toBe("retrieval model other/model (PI_ZIP_JUDGE_MODEL) is not available");
 		delete process.env.PI_ZIP_JUDGE_MODEL;
+	});
+
+	test("PI_ZIP_RETRIEVAL_MODEL picks the retrieval model on its own, over the judge's setting, and is logged as the source", async () => {
+		process.env.PI_ZIP_JUDGE_MODEL = "other/model"; // not available: alone it would run nothing
+		process.env.PI_ZIP_RETRIEVAL_MODEL = "p/cheap:high";
+		const { sent, options, logs, retrieval } = await run([PLAN, ANSWER]);
+		expect(sent.length).toBe(2);
+		expect(retrieval.calls.map((c: Any) => [c.model, c.modelSource])).toEqual([["p/cheap", "PI_ZIP_RETRIEVAL_MODEL"], ["p/cheap", "PI_ZIP_RETRIEVAL_MODEL"]]);
+		expect(logs.find((r: Any) => r.type === "memory_config")).toMatchObject({ modelRef: "p/cheap:high", modelSource: "PI_ZIP_RETRIEVAL_MODEL" });
+		process.env.PI_ZIP_RETRIEVAL_MODEL = "missing/one";
+		process.env.PI_ZIP_JUDGE_MODEL = "p/cheap"; // available, but the retrieval setting wins and nothing falls back to it
+		const missing = await run([PLAN, ANSWER]);
+		expect(missing.sent.length).toBe(0);
+		expect(missing.retrieval.calls[0]).toMatchObject({ modelSource: "PI_ZIP_RETRIEVAL_MODEL", error: "retrieval model missing/one (PI_ZIP_RETRIEVAL_MODEL) is not available" });
+		delete process.env.PI_ZIP_RETRIEVAL_MODEL;
+		delete process.env.PI_ZIP_JUDGE_MODEL;
+	});
+
+	test("a retrieval record joins its prompt and says which search found each candidate", async () => {
+		const { retrieval } = await run([PLAN, ANSWER], { messageType: "user", prompt: 'how were the sockets fixed? it said "closing sockets in the pool"' });
+		expect(retrieval).toMatchObject({ leaf: "om", promptHead: 'how were the sockets fixed? it said "closing sockets in the pool"', phrases: ["closing sockets in the pool"], folded: 0 });
+		expect(retrieval.compacted).toBeGreaterThan(0);
+		const a3 = retrieval.evidence.find((x: Any) => x.handle === handleFor("a3"));
+		expect(a3).toMatchObject({ via: "quoted", hidden: "compacted", cited: true });
+		expect(typeof a3.ageH).toBe("number");
+		const words = await run(["not json", ANSWER]); // no plan: the prompt's own words
+		expect(words.retrieval.evidence.every((x: Any) => ["words", "paired", "graph"].includes(x.via))).toBe(true);
+		const planned = await run([PLAN, ANSWER]);
+		expect(planned.retrieval.evidence.map((x: Any) => x.via)).toContain("-/how");
 	});
 });
 
@@ -1324,6 +1669,22 @@ describe("injection into the run's requests", () => {
 		expect(out2.messages.slice(0, 4)).toEqual(out1.messages); // one cacheable prefix across the run
 		expect(out2.messages.length).toBe(6);
 		expect(seen()).toEqual({ injected: 1, reinjected: 1 }); // logged once per run, the repeat is only counted
+		zip.agentEnd();
+		zip.shutdown();
+	});
+
+	test("silent background notes (pending empty, or finished with nothing relevant) are never injected into requests", async () => {
+		const { zip, ctx, entries, prompt, setNote, seen } = zipWith(null);
+		zip.sessionStart(ctx);
+		await startZip(zip, ctx, { prompt });
+		const first = flat(entries);
+		setNote({ prompt, pending: "", text: null, found: false } as Any);
+		expect(await zip.context({ messages: first }, ctx)).toBeUndefined();
+		setNote({ prompt, pending: "", text: "", found: false } as Any);
+		expect(await zip.context({ messages: first }, ctx)).toBeUndefined();
+		setNote({ prompt, pending: "", text: NOTHING_NOTE, found: false } as Any);
+		expect(await zip.context({ messages: first }, ctx)).toBeUndefined();
+		expect(seen()).toEqual({ injected: 0, reinjected: 0 });
 		zip.agentEnd();
 		zip.shutdown();
 	});

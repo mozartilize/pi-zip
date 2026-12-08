@@ -15,3 +15,5 @@ process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-zip-test-agent-
 // ... and writes summaries on the test's session model: a PI_ZIP_SUMMARY_MODEL from the developer's shell names a model the test
 // registries do not have, so every summary would take the no-model fallback (tests that need the override set it themselves).
 delete process.env.PI_ZIP_SUMMARY_MODEL;
+// ... and picks retrieval models from each test's own registry: a PI_ZIP_RETRIEVAL_MODEL from the shell would override them.
+delete process.env.PI_ZIP_RETRIEVAL_MODEL;

@@ -335,7 +335,9 @@ export interface RecallHooks {
 	onRecall(handles: string[], chars: number, entryIds: (string | null)[]): void;
 	labelOf?(handle: string): string | undefined; // "read src/learn.ts" for a handle folded in this branch
 	/** No arguments: the current run's historical retrieval findings, waited for; null when the run has none. */
-	retrievalNote?(ctx: Any, signal?: AbortSignal): Promise<string | null>;
+	retrievalNote?(ctx: Any, signal?: AbortSignal, toolCallId?: string): Promise<string | null>;
+	/** On-demand historical retrieval for an explicit natural-language question; null when unavailable. */
+	retrievalQuery?(query: string, ctx: Any, signal?: AbortSignal, toolCallId?: string): Promise<{ text: string; found: boolean; cited?: string[]; isError?: boolean } | null>;
 }
 
 /** Responses endpoints can make every field required when strict is omitted. Preserve recall's optional arguments explicitly.
@@ -378,14 +380,15 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			"A summary that quotes a very long user request with its middle left out names that request's handle too: recall returns the whole request. " +
 			'For a part, add grep (case-insensitive regular expression; matching lines with line numbers) or range (e.g. "120-240"). ' +
 			"No handle at hand? grep alone searches every earlier tool output of the session and labels each match with its output's handle and command. " +
-			"Large results come in pages of characters: when a page says more is left, call again with offset. " +
-			"With no arguments: wait for the pending historical retrieval of the current request (a pi-zip note says when one is running) and return its findings.",
+			"Need earlier facts or decisions without knowing the handle or exact regex? Pass query (a question) to search hidden earlier records (folded or compacted) and return synthesized findings with handles. " +
+			"Large results come in pages of characters: when a page says more is left, call again with offset.",
 		parameters: {
 			type: "object",
 			properties: {
 				handle: { type: "string", description: "A handle from a folded block's marker line or a summary" },
 				handles: { type: "array", items: { type: "string" }, description: "Optional batch: several handles at once; each is returned as its own labelled section" },
 				requests: { type: "string", description: 'Optional: recall user request(s) by 1-based branch request number or inclusive range, e.g. "85" or "20-41" (mutually exclusive with handle/handles)' },
+				query: { type: "string", description: "Optional: natural-language question to search hidden earlier session records (folded or compacted) and synthesize findings with handles (mutually exclusive with handle/handles/requests/grep/scope/range)" },
 				scope: { type: "string", enum: ["outputs", "requests", "assistant", "all"], description: 'Optional scope for grep without a handle: "outputs" (default), "requests", "assistant", or "all"' },
 				grep: { type: "string", description: "Optional: only lines matching this case-insensitive regular expression, with line numbers (applied to every handle or request). Without any handle/requests: searches earlier records of the session" },
 				range: { type: "string", description: 'Optional: only this line range, e.g. "120-240" (applied to every handle or request)' },
@@ -402,16 +405,34 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 			const secs: RecallSectionInfo[] = Array.isArray(result?.details?.sections) ? result.details.sections : [];
 			return lines((w) => recallResultLines(secs, text, !!options?.expanded, w, theme, measure));
 		},
-		async execute(_id: string, params: Any, signal: Any, _onUpdate: Any, ctx: Any): Promise<Any> {
+		async execute(id: string, params: Any, signal: Any, _onUpdate: Any, ctx: Any): Promise<Any> {
 			const grep = params?.grep !== undefined ? String(params.grep) : undefined;
 			const range = params?.range !== undefined ? String(params.range) : undefined;
 			const requests = params?.requests !== undefined ? String(params.requests).trim() : undefined;
+			const rawQuery = params?.query;
+			const query = rawQuery !== undefined ? String(rawQuery).trim() : undefined;
 			const rawScope = params?.scope !== undefined ? String(params.scope).trim() : undefined;
 			const offset = params?.offset;
 			const limit = params?.limit;
 			const handles: string[] = [];
 			if (typeof params?.handle === "string" && params.handle.trim()) handles.push(params.handle.trim());
 			if (Array.isArray(params?.handles)) for (const h of params.handles) if (typeof h === "string" && h.trim() && !handles.includes(h.trim())) handles.push(h.trim());
+			if (rawQuery !== undefined) {
+				if (!query) return { content: [{ type: "text", text: "query must be a non-empty question." }], details: {}, isError: true };
+				if (handles.length > 0 || !!requests || grep !== undefined || rawScope !== undefined || range !== undefined) {
+					return { content: [{ type: "text", text: "query cannot be combined with handle, handles, requests, grep, scope, or range." }], details: {}, isError: true };
+				}
+				if (!hooks.retrievalQuery) {
+					return { content: [{ type: "text", text: "Historical query retrieval is unavailable in this session; use grep or handle instead." }], details: {}, isError: true };
+				}
+				try {
+					const out = await hooks.retrievalQuery(query, ctx, signal ?? undefined, id);
+					if (!out) return { content: [{ type: "text", text: "Historical query retrieval is unavailable in this session; use grep or handle instead." }], details: {}, isError: true };
+					return { content: [{ type: "text", text: out.text }], details: { query, retrieval: true, found: out.found, cited: out.cited ?? [], sections: [] }, isError: !!out.isError };
+				} catch (err) {
+					return { content: [{ type: "text", text: `${RECALL_TOOL} failed: ${err instanceof Error ? err.message : String(err)}` }], details: {}, isError: true };
+				}
+			}
 			if (rawScope !== undefined && rawScope !== "outputs" && rawScope !== "requests" && rawScope !== "assistant" && rawScope !== "all") {
 				return { content: [{ type: "text", text: `(invalid scope "${rawScope}"; use "outputs", "requests", "assistant", or "all")` }], details: {}, isError: true };
 			}
@@ -445,10 +466,10 @@ export function registerRecallTool(pi: ExtensionAPI, hooks: RecallHooks) {
 				}
 			}
 			if (!handles.length && !requests && grep === undefined && hooks.retrievalNote) {
-				const note = await hooks.retrievalNote(ctx, signal ?? undefined).catch(() => null);
+				const note = await hooks.retrievalNote(ctx, signal ?? undefined, id).catch(() => null);
 				if (note !== null) return { content: [{ type: "text", text: note }], details: { retrieval: true, sections: [] }, isError: false };
 			}
-			if (!handles.length) return { content: [{ type: "text", text: "Pass handle (one string), handles (array), or requests (e.g. \"1-5\"); or grep alone to search earlier session records. (No historical retrieval is pending for this request.)" }], details: {}, isError: true };
+			if (!handles.length) return { content: [{ type: "text", text: 'Pass handle (one string), handles (array), requests (e.g. "1-5"), query (a question over hidden history), or grep alone to search earlier session records.' }], details: {}, isError: true };
 			try {
 				const { items, entryIds } = resolveHandlesInBranch(ctx.sessionManager.getBranch() as Any[], handles);
 				const out = recallSections(items, { grep, range, offset, limit });

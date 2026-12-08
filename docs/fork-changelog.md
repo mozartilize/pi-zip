@@ -4,6 +4,27 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- New `PI_ZIP_RETRIEVAL_MODEL=provider/id[:level]` picks the memory planner and answer model without changing the judge's.
+  Unset, retrieval keeps using `PI_ZIP_JUDGE_MODEL`, as before. Each call logs `modelSource`; an unavailable named model logs
+  which setting named it.
+- Retrieval logs can be reviewed without replaying sessions: `memory_retrieval` records `leaf`, `promptHead` (trace only),
+  `phrases`, a `folded` count and, per candidate, `via` (which search found it) and `ageH`; `memory_usage` records
+  `promptEntryId` and `noteChars`.
+- Automatic retrieval no longer searches the part a compaction keeps in view (from `firstKeptEntryId` to the compaction record).
+  In a review of 61 delivered notes (2026-11-23 to 2026-12-08), all 7 notes whose evidence came only from that part repeated
+  text the model could already read. `compacted` counts and the `no compaction yet` gate use the same boundary.
+- Text the user copied into the prompt (quoted spans, fenced failure lines, error-class lines) is searched as exact phrases
+  ahead of keyword sets. In the review, a repeated `Unable to load parameters for the selected alert` error had a diagnosed
+  earlier occurrence that the note missed; it is now the first candidate.
+- The answer call reads whether each item is compacted or folded, prefers compacted items for the same fact, and does not
+  answer an external-knowledge question with related internal code.
+- The planner and answer call read the whole context since the latest compaction (its summary, then every user and assistant
+  message, tool calls as one line, outputs left out; at most 25,000 words) instead of the last three user turns. Each item listed
+  as needed must state whether the agent already has its fact (`recent`, `summary`, `workspace`, `no`); only `no` items are
+  kept. `relevancePolicy` is now `dependency-v4`. Offline, on 44 compacted checkpoints with `gpt-6-luna` (2 runs each): notes
+  on cases reviewed as useless fell from 6–9 to 1–3 of 17, notes kept on cases reviewed as good were 13 of 17 (three recent
+  turns: 10–11), and the v2_outbound redesign request no longer got a note. Cost per retrieval rose about 3.5× (~$0.008).
+
 - `PI_ZIP_SUMMARY_MODEL` no longer falls back to the session model. Before, a failed summary call (in one session: 5 of 5
   calls on `gpt-6-luna:max`, each stopped at the 16K output cap) was repeated on the session model, which cost $0.87 to $2.29
   per summary and doubled the wait. Now a failure gives the fallback summary, which is final for every session model; an
@@ -23,6 +44,11 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
   Only full-file overwrites (`write`) and identical repeated calls supersede deterministically; reads of edited files stay
   eligible for the judge model instead of early-folding at age 10 while still being worked on. Lookup cues (`lookupRefs`)
   still treat both `edit` and `write` as invalidating pre-edit reads.
+- Retrieval improvements:
+  - Added on-demand pull retrieval via `zip_recall({ query })`: searches all hidden records on the active branch (folded or compacted), runs direct FTS first and falls back to the query planner only when direct FTS yields zero candidates, skips the weak-search `minHits` gate, and works even when `PI_ZIP_RETRIEVAL=0` or before compaction. Logged as `memory_retrieval` with `mode: "query"`.
+  - Background retrieval now runs silently: no pending note while in flight and no `NOTHING_NOTE` injected into requests when nothing relevant is found. Only actual findings are injected.
+  - Automatic background retrieval now triggers only after the active branch has compacted history; branches with only folded outputs skip with `no compaction yet`.
+  - Improved `memory_usage` measurement: `noteTerms` drops plain single words and bare two-word slash alternations (`first/last`, `mới/thay`), delivery `toolResult` messages from `zip_recall` no longer mask subsequent term reuse, on-demand queries log `delivered: "zip_recall_query"`, and each record includes `assistantBefore` and `beforeFinal`.
 - A judge `cold` verdict no longer folds a read of an agent instruction file (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`, `copilot-instructions.md`, `*.instructions.md`) at age 10; it folds at the regular age. In recent sessions the
   model recalled early-folded `SKILL.md` outputs 11 times. The fold decision records the reason `instruction-file`.

@@ -24,8 +24,9 @@ export interface Scope {
 	folded: Set<string>;
 	/** The branch has a compaction: the messages it replaced are no longer in the model view either. */
 	compacted: boolean;
-	/** Searchable history: every entry before the latest compaction record (also the part it kept in view), plus folded entries.
-	 *  Positive marks only: absence from the view alone is not enough. */
+	/** Searchable history: every entry the latest compaction replaced (before its firstKeptEntryId), plus folded entries. The part the
+	 *  compaction kept in view and everything after it are not searchable unless folded. Positive marks only: absence from the view alone
+	 *  is not enough. */
 	hidden: Map<string, "folded" | "compacted">;
 	/** Conclusion entry id -> the user request it answered. Only a completed text answer without tool calls qualifies; subsequent
 	 *  assistant/tool work in the same turn invalidates it until a new completed answer arrives. */
@@ -57,6 +58,9 @@ export interface Evidence {
 	seq: number;
 	/** When the entry was written (ms since epoch), 0 when the entry has no timestamp. */
 	at: number;
+	/** Which search picked it, for tuning: "handle" (named in the prompt), "quoted" (verbatim phrase), "graph", "words" (the
+	 *  prompt's own words), "paired" (the result of a matched call), or the planner's "aspect/facet". */
+	via: string;
 }
 
 /** `candidates`: fixed override; omitted uses the topic-based cap. `ftsRows`: rows after the active-branch hidden scope filter. */
@@ -180,6 +184,44 @@ export function promptReferences(text: string): { paths: string[]; symbols: stri
 	return { paths: boundedReferences(paths, true), symbols: boundedReferences(symbols, false) };
 }
 
+/** Exact-phrase lookups per prompt, and the token bounds of one phrase. */
+export const PHRASE_LIMIT = 4, PHRASE_MIN_TOKENS = 2, PHRASE_MAX_TOKENS = 12;
+/** A failure word: in a fenced block, such a line is usually a copied log or UI message. */
+const FAILURE_WORD = /\b(?:[A-Z][A-Za-z]*(?:Error|Exception)|error|errors|failed|failure|unable|cannot|can't|denied|not found|not defined|invalid|refused|timed out|timeout)\b/i;
+/** Outside fenced code only an error class or an "error:" label marks a copied message; prose about errors is not one. */
+const FAILURE_LABEL = /\b[A-Z][A-Za-z]*(?:Error|Exception)\b|\b(?:error|fatal|exception)\s*:/i;
+/** File paths and globs are looked up through the graph; a path that names an error log is not an error message. */
+const PATH_LIKE = /(?:[A-Za-z]:)?[\w.~@*-]*(?:[\\/][\w.~@*-]+){2,}/g;
+
+/**
+ * Verbatim text the user copied into the prompt, searched as FTS phrases: quoted or backticked spans of 2+ words, and failure lines
+ * of 3+ words (in fenced code: any failure word; elsewhere: an error class or an "error:" label), file paths left out. A phrase is the longest run of words without digits (ids,
+ * counts and timestamps change between occurrences of the same message), at most PHRASE_MAX_TOKENS words. A shared keyword set
+ * cannot find "the same error as before"; a phrase does.
+ */
+export function promptPhrases(text: string): string[] {
+	const out: string[] = [];
+	const add = (span: string, min: number) => {
+		const runs: string[][] = [[]];
+		for (const w of span.toLowerCase().match(WORD_RE) ?? []) {
+			if (/\p{N}/u.test(w)) { if (runs[runs.length - 1].length) runs.push([]); }
+			else runs[runs.length - 1].push(w);
+		}
+		const best = runs.reduce((a, b) => (b.length > a.length ? b : a), []);
+		if (best.length < Math.max(PHRASE_MIN_TOKENS, min)) return;
+		const phrase = best.slice(0, PHRASE_MAX_TOKENS).join(" ");
+		if (!out.includes(phrase)) out.push(phrase);
+	};
+	for (const m of text.matchAll(/"([^"\n]{3,300})"|\u201c([^\u201d\n]{3,300})\u201d|`([^`\n]{3,300})`/g)) add((m[1] ?? m[2] ?? m[3]).replace(PATH_LIKE, " "), PHRASE_MIN_TOKENS);
+	let fenced = false;
+	for (const raw of text.split("\n")) {
+		if (/^\s*(?:```|~~~)/.test(raw)) { fenced = !fenced; continue; }
+		const line = raw.replace(PATH_LIKE, " ");
+		if (raw.length <= 400 && (fenced ? FAILURE_WORD : FAILURE_LABEL).test(line)) add(line, 3);
+	}
+	return out.slice(0, PHRASE_LIMIT);
+}
+
 /** A loaded skill arrives inside the prompt as a <skill ...>...</skill> block: its text is the skill file, not the user's request. */
 export const userText = (prompt: string) => prompt.replace(/<skill\b[^>]*>[\s\S]*?<\/skill>/g, " ").trim();
 
@@ -194,10 +236,10 @@ export const QUERY_HEAD = 32, QUERY_TAIL = 96;
 export interface KeywordSet { aspect?: string; facet?: string; lang?: string; keywords: string[] }
 
 /** The query of one prompt: the user's own words (no stopwords), and the planner's keyword sets when there is a plan. */
-export interface Query { tokens: string[]; handles: string[]; paths?: string[]; symbols?: string[]; sets?: KeywordSet[] }
+export interface Query { tokens: string[]; handles: string[]; paths?: string[]; symbols?: string[]; phrases?: string[]; sets?: KeywordSet[] }
 export function queryOf(prompt: string): Query {
 	const own = userText(prompt);
-	const refs = promptReferences(own);
+	const refs = { ...promptReferences(own), phrases: promptPhrases(own) };
 	const words = [...new Set(own.toLowerCase().match(WORD_RE) ?? [])]; // distinct, first-occurrence order
 	if (words.length <= QUERY_HEAD + QUERY_TAIL) return { tokens: words, handles: [...new Set(handleTokens(own))], ...refs };
 	// head: the first distinct words; tail: the distinct words nearest the end, in prompt order, none repeated from the head
@@ -302,6 +344,9 @@ const SEARCH_KINDS = ["user", "assistant", "thinking", "tool_call", "tool_result
  */
 export function searchesOf(q: Query): Array<{ aspect: string; facet: string; match: string; tokens: string[] }> {
 	const runs: Array<{ aspect: string; facet: string; match: string; tokens: string[] }> = [];
+	// Verbatim text from the prompt first: its own aspect, so its best entry is taken before any keyword set's.
+	const phrases = (q.phrases ?? []).slice(0, PHRASE_LIMIT).filter((p) => p.trim());
+	if (phrases.length) runs.push({ aspect: "quoted", facet: "what", match: `{body identifiers} : (${phrases.map(ftsPhrase).join(" OR ")})`, tokens: [...new Set(phrases.flatMap((p) => p.split(" ")))] });
 	for (const s of q.sets?.length ? q.sets : [{ keywords: q.tokens }]) {
 		const tokens = new Set<string>(), phrases: string[] = [];
 		for (const k of s.keywords) {
@@ -341,11 +386,12 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 	const topics = Math.max(1, new Set(runs.map((r) => r.aspect)).size);
 	const perRun = Math.max(40, Math.floor(limits.ftsRows / Math.max(1, runs.length)));
 	// At most PER_ENTRY_ROWS chunks per entry: a few long outputs matching on every chunk cannot fill all rows.
-	const lists: Array<{ aspect: string; facet: string; tokens: string[]; hits: Hit[] }> = runs.map((r) => ({ aspect: r.aspect, facet: r.facet, tokens: r.tokens, hits: eligible.length ? ftsSearchScoped(db, r.match, perRun, SEARCH_KINDS, PER_ENTRY_ROWS) : [] }));
+	const lists: Array<{ aspect: string; facet: string; tokens: string[]; hits: Hit[]; via: string }> = runs.map((r) => ({ aspect: r.aspect, facet: r.facet, tokens: r.tokens,
+		via: r.aspect === "quoted" ? "quoted" : q.sets?.length ? `${r.aspect || "-"}/${r.facet || "-"}` : "words", hits: eligible.length ? ftsSearchScoped(db, r.match, perRun, SEARCH_KINDS, PER_ENTRY_ROWS) : [] }));
 	const allTokens = [...new Set([...q.tokens, ...runs.flatMap((r) => r.tokens)])];
 	// Referential graph traversal: file paths and code symbols in the prompt -> hidden tool outputs, through indexed SQL only.
 	const graphList = eligible.length ? graphCandidates(db, q, lists.flatMap((l) => l.hits)) : [];
-	if (graphList.length) lists.push({ aspect: "graph", facet: "", tokens: allTokens, hits: graphList });
+	if (graphList.length) lists.push({ aspect: "graph", facet: "", tokens: allTokens, hits: graphList, via: "graph" });
 	const hitCount = lists.reduce((n, l) => n + l.hits.length, 0);
 
 	// Identical excerpts from separate executions can hide different outcomes or dates; keep their handles independently.
@@ -360,7 +406,7 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 			: sourceSlice(e, h.block_index, h.char_start) || h.body;
 	};
 	type Passage = { blockIndex: number; chunkIndex: number; excerpt: string; text: string };
-	const picked = new Map<string, { hit: Hit; exact: boolean; tokens: string[]; passages: Passage[] }>();
+	const picked = new Map<string, { hit: Hit; exact: boolean; tokens: string[]; passages: Passage[]; via: string }>();
 	const seenExcerpts = new Set<string>();
 	const passage = (h: Hit, exact: boolean, tokens: string[], n: number): Passage | null => {
 		const text = sliceText(h, exact);
@@ -373,7 +419,7 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 
 	for (const hit of named) {
 		if (picked.has(hit.entry_id!)) continue;
-		picked.set(hit.entry_id!, { hit, exact: true, tokens: allTokens, passages: [passage(hit, true, allTokens, limits.excerptChars)!] });
+		picked.set(hit.entry_id!, { hit, exact: true, tokens: allTokens, passages: [passage(hit, true, allTokens, limits.excerptChars)!], via: "handle" });
 	}
 	// Grow sublinearly with topics, not facets or the extra graph stream, to bound evidence cost without fixing every request at 32.
 	const cap = (limits.candidates ?? Math.min(32, Math.ceil(8 * Math.sqrt(topics)))) + named.length;
@@ -382,7 +428,7 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 	// (benchmark logs, long tool outputs) take the candidates of an aspect about a design decision that fewer records mention.
 	const byAspect = new Map<string, typeof lists>();
 	for (const l of lists) byAspect.set(l.aspect, [...(byAspect.get(l.aspect) ?? []), l]);
-	const aspects: Array<Array<{ entryId: string; hits: Hit[]; tokens: string[] }>> = [];
+	const aspects: Array<Array<{ entryId: string; hits: Hit[]; tokens: string[]; via: string }>> = [];
 	for (const group of byAspect.values()) {
 		// the "why" query of an aspect goes first: design decisions and requirements are what a question about behavior needs
 		const streams = [...group].sort((a, b) => (b.facet === "why" ? 1 : 0) - (a.facet === "why" ? 1 : 0)).map((l) => {
@@ -391,19 +437,24 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 				if (!h.entry_id) continue;
 				byEntry.set(h.entry_id, [...(byEntry.get(h.entry_id) ?? []), h]);
 			}
-			return { tokens: l.tokens, entries: [...byEntry.entries()] };
+			return { tokens: l.tokens, via: l.via, entries: [...byEntry.entries()] };
 		});
-		const order: Array<{ entryId: string; hits: Hit[]; tokens: string[] }> = [], seen = new Set<string>();
+		const order: Array<{ entryId: string; hits: Hit[]; tokens: string[]; via: string }> = [], seen = new Set<string>();
 		for (let depth = 0, more = true; more; depth++) {
 			more = false;
+			const level: typeof order = [];
 			for (const st of streams) {
 				if (depth >= st.entries.length) continue;
 				more = true;
 				const [entryId, hits] = st.entries[depth];
 				if (seen.has(entryId)) continue;
 				seen.add(entryId);
-				order.push({ entryId, hits, tokens: st.tokens });
+				level.push({ entryId, hits, tokens: st.tokens, via: st.via });
 			}
+			// Within one rank level, compacted sources first: a folded output still has its placeholder (handle, command, key lines)
+			// in the model view and can be reopened by the model; compacted text survives only in the compaction summary.
+			const gone = (x: { entryId: string }) => (scope.hidden.get(x.entryId) === "compacted" ? 0 : 1);
+			order.push(...level.map((x, i) => ({ x, i })).sort((a, b) => gone(a.x) - gone(b.x) || a.i - b.i).map(({ x }) => x));
 		}
 		if (order.length) aspects.push(order);
 	}
@@ -411,11 +462,11 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 	const chunksOf = new Map<string, Hit[]>();
 	for (const l of lists) for (const h of l.hits) if (h.entry_id) chunksOf.set(h.entry_id, [...(chunksOf.get(h.entry_id) ?? []), h]);
 	const subWindow = Math.min(1200, limits.excerptChars);
-	const take = (own: Hit[], tokens: string[]): boolean => {
+	const take = (own: Hit[], tokens: string[], via: string): boolean => {
 		const hits = [...own, ...(chunksOf.get(own[0].entry_id!) ?? []).filter((h) => !own.some((o) => o.object_id === h.object_id))];
 		const first = passage(hits[0], false, tokens, limits.excerptChars);
 		if (!first) return false;
-		const c = { hit: hits[0], exact: false, tokens, passages: [first] };
+		const c = { hit: hits[0], exact: false, tokens, passages: [first], via };
 		picked.set(hits[0].entry_id!, c);
 		// extra passages for tool outputs only: prose and reasoning are quoted from their winning passage
 		if (limits.excerptChars >= 1200 && hits[0].kind === "tool_result") {
@@ -434,15 +485,15 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 			if (picked.size >= cap) break;
 			if (depth >= order.length) continue;
 			more = true;
-			const { entryId, hits, tokens } = order[depth];
-			if (picked.has(entryId) || !take(hits, tokens)) continue;
+			const { entryId, hits, tokens, via } = order[depth];
+			if (picked.has(entryId) || !take(hits, tokens, via)) continue;
 			// one hop: a matched call brings the output it produced (its title then shows the call)
 			const res = pairedResult(db, hits[0]);
 			if (res && usable(res) && !picked.has(res) && picked.size < cap) {
 				const rows = db.prepare(
 					`SELECT ${HIT_COLS}, 0 AS rank FROM search_docs d WHERE d.entry_id = ? AND d.object_type = 'chunk' AND d.kind = 'tool_result' ORDER BY d.block_index, d.chunk_index LIMIT 1`,
 				).all(res) as Hit[];
-				if (rows.length) take(rows, tokens);
+				if (rows.length) take(rows, tokens, "paired");
 			}
 		}
 	}
@@ -475,6 +526,7 @@ export function retrieve(db: Db, q: Query, scope: Scope, limits: SearchLimits = 
 			context: i < limits.expand && kind !== "thinking" ? contextOf(db, h, scope) : [],
 			seq: Number(h.seq ?? 0),
 			at: Date.parse(e?.timestamp ?? "") || 0,
+			via: c.via,
 		};
 	});
 	return { evidence, hits: named.length + hitCount, inBranch: named.length + hitCount, named: named.length };
@@ -525,9 +577,16 @@ function contextOf(db: Db, h: Hit, scope: Scope): string[] {
 	return out;
 }
 
-/** Count searchable history entries (before the latest compaction, or folded). An entry merely absent from the view does not count. */
+/** Count searchable history entries (replaced by the latest compaction, or folded). An entry merely absent from the view does not count. */
 export function hiddenOutputs(scope: Scope): number {
 	return scope.hidden.size;
+}
+
+/** Count searchable history entries the latest compaction replaced (before its firstKeptEntryId). */
+export function compactedOutputs(scope: Scope): number {
+	let n = 0;
+	for (const kind of scope.hidden.values()) if (kind === "compacted") n++;
+	return n;
 }
 
 /** Branch scope from Pi's session manager: the active ancestry and what the current model view shows in full. */
@@ -555,12 +614,16 @@ export function scopeOf(ctx: Any): Scope {
 	const byId = new Map<string, Any>(branch.map((e: Any) => [e?.id, e]));
 	const hidden = new Map<string, "folded" | "compacted">();
 	const compaction = [...branch].reverse().find((e) => e?.type === "compaction");
-	// Everything on the active branch before the latest compaction record is searchable, including the part the compaction kept in
-	// view (from firstKeptEntryId on): the note is advisory, and the main model may have lost track of retained text too. Branch
-	// order, not timestamps: it is the active branch's own time order, and an entry without a timestamp still has a place in it.
+	// Searchable as compacted: what the latest compaction replaced, i.e. the active branch before its firstKeptEntryId. The kept part
+	// (firstKeptEntryId up to the compaction record) is still in the model view verbatim, so a note quoting it repeats what the model
+	// already reads. A compaction that keeps nothing (firstKeptEntryId missing, not on the branch, or at/after the record) replaces
+	// everything before its record. Branch order, not timestamps: it is the active branch's own time order, and an entry without a
+	// timestamp still has a place in it.
 	const boundary = compaction ? branch.findIndex((e) => e.id === compaction.id) : -1;
+	const kept = compaction ? branch.findIndex((e) => e.id === compaction.firstKeptEntryId) : -1;
+	const cut = kept >= 0 && kept < boundary ? kept : boundary;
 	if (projected) {
-		for (const e of branch.slice(0, Math.max(0, boundary))) {
+		for (const e of branch.slice(0, Math.max(0, cut))) {
 			if (textBlocks(e).length) hidden.set(e.id, "compacted");
 		}
 		for (const id of folded) if (byId.has(id) && !visible.has(id) && textBlocks(byId.get(id)).length) hidden.set(id, "folded");

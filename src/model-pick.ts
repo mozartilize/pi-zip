@@ -1,6 +1,6 @@
 import { reasonsByDefault } from "./reasoning-policy.ts";
-// Which model a background call runs on, shared by the judge and the retrieval assistant: the same `provider/id[:level]`
-// configuration (PI_ZIP_JUDGE_MODEL), the same thinking-level clamping, no separate setting per feature.
+// Model references and thinking levels for background calls: the judge (PI_ZIP_JUDGE_MODEL), the retrieval assistant
+// (PI_ZIP_RETRIEVAL_MODEL, else the judge's setting) and summaries share the `provider/id[:level]` syntax and level clamping.
 import { type Any } from "./util.ts";
 
 export const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;

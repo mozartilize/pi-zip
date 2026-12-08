@@ -7,10 +7,14 @@ import type { Any } from "../util.ts";
 /** Terms kept per note, and terms listed in a usage record. */
 const MAX_TERMS = 40, MAX_LISTED = 12;
 
+/** Plain prose words (lowercase or TitleCase) and bare two-word slash alternations ("first/last", "mới/thay") match by chance. */
+const PLAIN_WORD = /^\p{Lu}?\p{Ll}+$/u;
+const PLAIN_SLASH = /^\p{L}+\/\p{L}+$/u;
+
 /**
  * The distinctive terms of a rendered note's findings: backticked spans, and tokens with a digit, "_", "/", "." or an inner capital
- * (paths, identifiers, versions, ids). Plain words are left out: they match by chance. The header, the Evidence lines (handles) and the
- * closing disclaimer are not findings. `exclude`: terms never counted (the cited handles).
+ * (paths, identifiers, versions, ids). Plain words and bare two-word slash alternations are left out: they match by chance. The header,
+ * the Evidence lines (handles) and the closing disclaimer are not findings. `exclude`: terms never counted (the cited handles).
  */
 export function noteTerms(text: string, exclude: Iterable<string> = []): string[] {
 	const skip = new Set(exclude);
@@ -19,7 +23,10 @@ export function noteTerms(text: string, exclude: Iterable<string> = []): string[
 		return t && !t.startsWith("[pi-zip") && !t.startsWith("Evidence:") && !t.startsWith("These are historical observations");
 	}).join("\n");
 	const out = new Set<string>();
-	const add = (t: string) => { t = t.trim(); if (t.length >= 3 && !skip.has(t)) out.add(t); };
+	const add = (t: string) => {
+		t = t.trim();
+		if (t.length >= 3 && !skip.has(t) && !PLAIN_WORD.test(t) && !PLAIN_SLASH.test(t)) out.add(t);
+	};
 	for (const m of body.matchAll(/`([^`\n]{3,120})`/g)) add(m[1]);
 	for (const m of body.replace(/`[^`\n]*`/g, " ").matchAll(/[\p{L}\p{N}_][\p{L}\p{N}_./:-]*[\p{L}\p{N}_]/gu)) {
 		const t = m[0];

@@ -214,8 +214,10 @@ export class ZipFork extends Zip {
 	}
 	memory: RequestMemory | null = null;
 	private notes = new RequestNotes(rec => this.ledger(rec));
-	retrievalNote = (ctx: Any, signal?: AbortSignal): Promise<string | null> =>
-		this.memory?.awaitNote && this.inRun ? this.memory.awaitNote(ctx, signal) : Promise.resolve(null);
+	retrievalNote = (ctx: Any, signal?: AbortSignal, toolCallId?: string): Promise<string | null> =>
+		this.memory?.awaitNote && this.inRun ? this.memory.awaitNote(ctx, signal, toolCallId) : Promise.resolve(null);
+	retrievalQuery = (query: string, ctx: Any, signal?: AbortSignal, toolCallId?: string) =>
+		this.memory?.query ? this.memory.query(ctx, query, signal, toolCallId) : Promise.resolve(null);
 
 	private noteHost() {
 		return { inRun: this.inRun, recallMode: this.recallMode, steerIds: this.steerIds, foldedCalls: this.foldedCalls,

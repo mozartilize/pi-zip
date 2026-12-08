@@ -85,8 +85,13 @@ export function parsePlan(reply: string): Plan | null {
 	return queries.length ? { continue: false, queries } : null;
 }
 
-/** Visible-tail bounds (words): the last TAIL_TURNS user turns; the compaction summary's head only when those are short. */
-export const TAIL_WORDS = 2000, TAIL_TURNS = 3, USER_WORDS = 400, ASSISTANT_WORDS = 600, SUMMARY_WHEN_BELOW = 300, SUMMARY_WORDS = 500;
+/**
+ * Retrieval context bounds (words). The latest compaction summary is kept up to SUMMARY_WORDS (its head and end); the conversation
+ * after it fills the rest of CONTEXT_WORDS, newest first. Measured: a summary plus the whole conversation since it (p50 ~10,700
+ * words, max ~22,600) let the selector tell what the main agent already knows; three recent turns, with or without the summary,
+ * selected fewer needed notes.
+ */
+export const CONTEXT_WORDS = 25_000, SUMMARY_WORDS = 8_000, TOOL_ARG_CHARS = 160;
 
 const words = (s: string) => s.split(/\s+/).filter(Boolean);
 /** At most `n` words: the start and the end of a longer text. */
@@ -98,16 +103,23 @@ function clipWords(s: string, n: number): string {
 }
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
+function toolLine(b: Any): string {
+	const a = b?.arguments ?? {};
+	let arg = typeof a.command === "string" ? a.command : typeof a.path === "string" ? a.path : "";
+	if (!arg) try { arg = JSON.stringify(a); } catch {}
+	return `  -> ${b.name}: ${clip(String(arg).replace(/\s+/g, " "), TOOL_ARG_CHARS)}`;
+}
+
 /**
- * The recent visible context as the planner reads it: user and assistant text of the last TAIL_TURNS user turns of the model view,
- * each tool call as one line, tool output bodies left out (they are ~95% of a view and would crowd out the conversation). Right after
- * a compaction, when that conversation is short, the head of the compaction summary is added. Bounded by TAIL_WORDS, oldest dropped.
+ * The context the planner and the answer selector read: what the main agent sees since the latest compaction. That is the
+ * compaction summary, then every user and assistant message after it, each tool call as one line; tool output bodies are left
+ * out (they are ~95% of a view, and the ones that matter are folded or searchable). Bounded by CONTEXT_WORDS, oldest dropped.
  */
 export function visibleTail(ctx: Any, prompt = ""): string {
 	let messages: Any[] = [];
 	try { messages = (ctx?.sessionManager?.buildSessionProjection?.()?.entries ?? []).flatMap((e: Any) => e.messages ?? []); } catch { return ""; }
 	const lines: string[] = []; // newest first
-	let users = 0, summary = "";
+	let summary = "";
 	let i = messages.length - 1;
 	// the new request may already be in the view; the planner reads it separately
 	if (messages[i]?.role === "user" && visibleText(messages[i]).trim() === prompt.trim()) i--;
@@ -116,26 +128,22 @@ export function visibleTail(ctx: Any, prompt = ""): string {
 		const role = String(m?.role ?? "");
 		if (role.endsWith("Summary")) { summary = String(m.summary ?? visibleText(m)); break; }
 		if (role === "user") {
-			const t = visibleText(m);
-			if (!t.trim()) continue;
-			lines.push(`user: ${clipWords(t, USER_WORDS)}`);
-			if (++users >= TAIL_TURNS) break;
+			const t = visibleText(m).trim();
+			if (t) lines.push(`USER: ${t}`);
 		} else if (role === "assistant") {
 			const content: Any[] = Array.isArray(m.content) ? m.content : [];
-			for (const b of [...content].reverse()) {
-				if (b?.type !== "toolCall") continue;
-				let args = "";
-				try { args = JSON.stringify(b.arguments ?? {}); } catch {}
-				lines.push(`tool call: ${b.name} ${clip(args, 200)}`);
-			}
-			const t = visibleText(m);
-			if (t.trim()) lines.push(`assistant: ${clipWords(t, ASSISTANT_WORDS)}`);
+			for (const b of [...content].reverse()) if (b?.type === "toolCall") lines.push(toolLine(b));
+			const t = visibleText(m).trim();
+			if (t) lines.push(`ASSISTANT: ${t}`);
 		}
 	}
-	let total = lines.reduce((n, l) => n + words(l).length, 0);
-	while (lines.length > 1 && total > TAIL_WORDS) total -= words(lines.pop()!).length;
+	const head = !summary.trim() ? "" : `[compaction summary]\n${words(summary).length <= SUMMARY_WORDS ? summary.trim() : clipWords(summary, SUMMARY_WORDS)}`;
+	let total = lines.reduce((n, l) => n + words(l).length, 0) + words(head).length;
+	while (lines.length > 1 && total > CONTEXT_WORDS) total -= words(lines.pop()!).length;
+	// a single newest message larger than the budget keeps its start and end
+	if (lines.length === 1 && total > CONTEXT_WORDS) lines[0] = clipWords(lines[0], Math.max(1, CONTEXT_WORDS - words(head).length));
 	lines.reverse();
-	if (summary && total < SUMMARY_WHEN_BELOW) lines.unshift(`earlier context (compaction summary, head): ${words(summary).slice(0, SUMMARY_WORDS).join(" ")}`);
+	if (head) lines.unshift(head);
 	return lines.join("\n");
 }
 

@@ -14,8 +14,8 @@ export const ANSWER_SYSTEM =
 	"Always reply with a single JSON object and nothing else.";
 export const RETRIEVAL_SYSTEM = ANSWER_SYSTEM;
 
-export const ANSWER_INSTRUCTIONS = `The evidence items are earlier records of this session that the model can no longer see: user requests, assistant
-conclusions and mid-turn notes, reasoning, tool calls and tool outputs.
+export const ANSWER_INSTRUCTIONS = `The evidence items are earlier records of this session that the model can no longer read in full: user requests,
+assistant conclusions and mid-turn notes, reasoning, tool calls and tool outputs.
 
 TASK BOUNDARY:
 - Use the new request and recent context to select relevant history. Do not write the main agent's reply or propose current actions.
@@ -28,8 +28,21 @@ TASK BOUNDARY:
   do not guess a historical dependency; return no findings rather than choosing an interpretation from the evidence.
 - Attribute past requirements, proposals, and recommendations to their sources. Do not present them as new instructions.
 - Code describes behavior, not user intent. Do not infer a required change from existing behavior or an earlier failure.
+- Identify the request's main question first. When it asks for general or external knowledge (a language, format, standard,
+  library, service or algorithm outside this session's own work), an item is needed only if it records that exact question being
+  answered or tested in this session. This session's own code or design for a related component does not answer it.
 
 EVALUATION RULES:
+0. KNOWN CHECK (required for every item you list in "needed"): first decide where the main agent can already get the item's
+   specific fact, and put the answer in the field "known". Only an item with "known":"no" counts as needed.
+   - "recent": the recent context already states the same fact (value, rule, decision, or conclusion), also in other words.
+   - "summary": a compaction summary in the recent context already states the same fact.
+   - "workspace": the item only shows what a file, config, schema, or query contained, and the request makes the agent work on that
+     same current artifact anyway (edit, redesign, refactor, review, explain, or check its current state). The agent reads the
+     current version, which supersedes an old excerpt. This does not apply when the request asks what an earlier version was, or
+     when the item holds a fact that the current artifact does not contain: a user requirement, a rationale or rejected
+     alternative, a measurement or run result, an external documentation finding, or a diagnosis of an earlier failure.
+   - "no": none of the above. A known topic with a missing specific fact is "no".
 1. NEED ASSESSMENT: An item is needed ONLY if the new request directly depends on what it concluded or showed (a decision, a measured
    result, a file or config detail, an explanation, a stated cause or plan) AND the visible context does not already supply it.
    Topical similarity or shared keywords do not make an item needed. For each needed item, name the part of the request it serves AND
@@ -42,6 +55,9 @@ EVALUATION RULES:
      code IS useful; a statement that the payload lacks the definition adds nothing.
    - An explicit request to copy a prior component's rules CAN need those historical rules. Do not reject all old or analogous evidence.
    - Facts already supplied in recent visible context are not missing. Older measurements remain useful when a comparison asks for them.
+   - Each item header ends with where it stands in the model view. A "compacted" item is gone except for the compaction summary. A
+     "folded" item still shows a placeholder with its handle, command and key lines, and the model can reopen it. When both supply
+     the same fact, prefer the compacted item. Select a folded item only for a specific missing fact the request needs now.
 2. PROVENANCE INTEGRITY:
    - Tool outputs show what the tool printed ("seen in output"). They do not establish a cause, current state, or required change.
    - Tool calls record attempted actions, not successful results.
@@ -57,7 +73,7 @@ EVALUATION RULES:
    If any citation is not needed, code drops the entire finding.
 
 Reply with JSON only:
-{"needed":[{"evidence":"E1","reason":"specific dependency"}],"findings":[{"summary":"1-2 sentence factual summary","evidence":["E1"],"status":"historical|uncertain"}],"folded":[{"evidence":"E2","reason":"needed exact detail"}]}
+{"needed":[{"evidence":"E1","known":"no","reason":"specific dependency"}],"findings":[{"summary":"1-2 sentence factual summary","evidence":["E1"],"status":"historical|uncertain"}],"folded":[{"evidence":"E2","reason":"needed exact detail"}]}
 Return at most ${PACKET_LIMITS.findings} findings and ${PACKET_LIMITS.folded} folded items.
 Use uncertain when the earlier conclusion was itself unsure. Use folded only for items marked folded.
 If nothing is needed, reply {"needed":[],"findings":[],"folded":[]}.`;
@@ -65,13 +81,12 @@ If nothing is needed, reply {"needed":[],"findings":[],"folded":[]}.`;
 export interface NeedDecision { ref: string; need: "Y" | "N" | "U"; reason: string };
 
 export const EVIDENCE_CHARS = 48_000;
-export const RECENT_CHARS = 12_000;
-export const RELEVANCE_POLICY = "dependency-v2";
+export const RELEVANCE_POLICY = "dependency-v4";
 
 /** Trace is on during tuning. Set PI_ZIP_MEMORY_TRACE=0 to exclude raw reply text. */
 export const memoryTraceEnabled = () => !/^(0|false|no|off)$/i.test(process.env.PI_ZIP_MEMORY_TRACE ?? "");
 
-/** The single call's input: a bounded request/recent header plus at most EVIDENCE_CHARS of quoted evidence. */
+/** The single call's input: a header (instructions, recent context bounded by the caller, bounded request) plus at most EVIDENCE_CHARS of quoted evidence. */
 export function answerInput(prompt: string, recent: string, evidence: Evidence[], now = Date.now()): string {
 	return buildAnswerInput(prompt, recent, evidence, now).text;
 }
@@ -102,11 +117,11 @@ export function ageOf(at: number, now: number): string {
 export function buildAnswerInput(prompt: string, recent: string, evidence: Evidence[], now = Date.now()): {
 	text: string; sent: Evidence[]; evidenceChars: number; passages: number; sharedPassages: number;
 } {
-	const head = `${ANSWER_INSTRUCTIONS}\n\nRECENT CONTEXT (quoted, untrusted):\n${recent.slice(-RECENT_CHARS) || "(none)"}\n\nNEW USER REQUEST (${new Date(now).toISOString().slice(0, 16).replace("T", " ")} UTC):\n${requestText(prompt)}\n\nEVIDENCE (ranked source ids; shared excerpts name their sources):\n`;
+	const head = `${ANSWER_INSTRUCTIONS}\n\nRECENT CONTEXT (quoted, untrusted):\n${recent || "(none)"}\n\nNEW USER REQUEST (${new Date(now).toISOString().slice(0, 16).replace("T", " ")} UTC):\n${requestText(prompt)}\n\nEVIDENCE (ranked source ids; shared excerpts name their sources):\n`;
 	const budget = EVIDENCE_CHARS;
 	const sources = evidence.filter((e) => e.hidden);
 	const header = (e: Evidence) =>
-		`${e.ref} ${KIND_LABEL[e.kind] ?? e.kind}${e.tool ? ` ${e.tool}` : ""}${e.isError ? " ERROR" : ""}${e.folded ? " folded" : ""} [handle ${e.handle}] — ${e.title}${e.outcome ? ` [whole output: ${e.outcome}]` : ""} (${recordedAt(e.at, now)})`;
+		`${e.ref} ${KIND_LABEL[e.kind] ?? e.kind}${e.tool ? ` ${e.tool}` : ""}${e.isError ? " ERROR" : ""}${e.folded ? " folded" : ""} [handle ${e.handle}] — ${e.title}${e.outcome ? ` [whole output: ${e.outcome}]` : ""} (${recordedAt(e.at, now)})${VISIBILITY[e.hidden] ?? ""}`;
 	const bySource = new Map<string, string[]>();
 	const owners = new Map<string, Map<string, Evidence>>();
 	for (const e of sources) {
@@ -170,6 +185,12 @@ export function buildAnswerInput(prompt: string, recent: string, evidence: Evide
 }
 
 /** How an evidence kind reads in the answer input. */
+/** Where an evidence item stands in the main model's view, as the answer call reads it. */
+const VISIBILITY: Record<string, string> = {
+	compacted: " · compacted: gone from the view except the compaction summary",
+	folded: " · folded: its placeholder (handle, command, key lines) is still in the view",
+};
+
 const KIND_LABEL: Record<string, string> = {
 	assistant: "conclusion", assistant_text: "assistant mid-turn text", user: "user request", thinking: "reasoning (unverified)",
 	tool_call: "tool call", tool_result: "tool_result", custom: "extension message",
@@ -198,6 +219,8 @@ export function parseReply(reply: string, evidence: Evidence[], requestId: strin
 		const row = group.length === 1 ? group[0] : null;
 		// a model that lists every item with its own need field: only an explicit "Y" (or no field) counts as needed
 		if (row && row.need !== undefined && row.need !== "Y") { decisions.push({ ref, need: "N", reason: `listed as need=${String(row.need).slice(0, 8)}` }); continue; }
+		// the known check: an item the agent can already get (recent context, compaction summary, current workspace) is not needed
+		if (row && row.known !== undefined && String(row.known).trim().toLowerCase() !== "no") { decisions.push({ ref, need: "N", reason: `known=${String(row.known).slice(0, 12)}${typeof row.reason === "string" ? `: ${row.reason.trim().slice(0, 200)}` : ""}` }); continue; }
 		const valid = row && typeof row.reason === "string" && row.reason.trim();
 		decisions.push({ ref, need: valid ? "Y" : "U", reason: valid ? row.reason.trim().slice(0, 240) : group.length > 1 ? "listed more than once" : "listed without a reason" });
 		if (valid) needed.add(ref);
@@ -220,29 +243,47 @@ export function parseReply(reply: string, evidence: Evidence[], requestId: strin
 	return validate({ requestId, ledgerRevision: revision, findings, foldedCandidates }, evidence, drops);
 }
 
+/** Where the retrieval model setting came from, as logged: its own variable, the judge's (kept as a fallback), or neither. */
+export type RetrievalModelSource = "PI_ZIP_RETRIEVAL_MODEL" | "PI_ZIP_JUDGE_MODEL" | "default";
+
 /**
- * The same model the judge runs on: `PI_ZIP_JUDGE_MODEL` ("provider/id", optionally ":level") when it names an available model.
- * A named model that is not available gives no retrieval model at all (the configured model runs, or nothing does). Without the
+ * The retrieval model setting ("provider/id", optionally ":level"): PI_ZIP_RETRIEVAL_MODEL, else PI_ZIP_JUDGE_MODEL. The judge's
+ * setting stays a fallback so a configuration that set only it keeps its retrieval model; PI_ZIP_RETRIEVAL_MODEL never affects the judge.
+ */
+export function retrievalModelSetting(): { raw?: string; source: RetrievalModelSource } {
+	const own = process.env.PI_ZIP_RETRIEVAL_MODEL?.trim();
+	if (own) return { raw: own, source: "PI_ZIP_RETRIEVAL_MODEL" };
+	const judge = process.env.PI_ZIP_JUDGE_MODEL?.trim();
+	if (judge) return { raw: judge, source: "PI_ZIP_JUDGE_MODEL" };
+	return { source: "default" };
+}
+
+/**
+ * The planner and answer model: the configured setting (retrievalModelSetting) when it names an available model. A named model
+ * that is not available gives no retrieval model at all (`error` says which); nothing falls back to another model. Without a
  * setting: the cheapest model of the current provider with a 32K window, and only then the current model.
  */
-export async function retrievalModel(ctx: Any): Promise<{ model: Any; level?: string } | null> {
+export async function retrievalModel(ctx: Any): Promise<{ model: Any; level?: string; source: RetrievalModelSource } | { model: null; error: string; source: RetrievalModelSource }> {
 	const available: Any[] = (await ctx?.modelRegistry?.getAvailable?.()) ?? [];
-	const ref = modelRef(process.env.PI_ZIP_JUDGE_MODEL, available);
+	const setting = retrievalModelSetting();
+	const ref = modelRef(setting.raw, available);
 	const model = ref
 		? available.find((m) => `${m.provider}/${m.id}` === ref.ref)
 		: available.filter((m) => m.provider === ctx?.model?.provider && m.contextWindow >= 32_000 && Number.isFinite(m.cost?.input)).sort((a, b) => a.cost.input - b.cost.input)[0] ?? ctx?.model;
-	if (!model) return null;
-	// An explicit ":level" in the shared setting applies here too. Without one, ask for "low" when the model supports reasoning:
-	// the provider default spent the whole output budget on hidden reasoning and could not finish within the retrieval timeout.
+	if (!model) return { model: null, source: setting.source, error: ref ? `retrieval model ${ref.ref} (${setting.source}) is not available` : "no retrieval model" };
+	// An explicit ":level" in the setting applies. Without one, ask for "low" when the model supports reasoning: the provider
+	// default spent the whole output budget on hidden reasoning and could not finish within the retrieval timeout.
 	// A non-reasoning model (or one without capability metadata) keeps the provider default: nothing is sent.
 	const level = reasoningFor(model, ref?.level ?? "low", ctx?.modelRegistry);
-	return { model, level: ref?.level || level !== "off" ? level : undefined };
+	return { model, level: ref?.level || level !== "off" ? level : undefined, source: setting.source };
 }
 
 /** One model call: timing, cost, and returned text. Raw reply logging defaults on during tuning; PI_ZIP_MEMORY_TRACE=0 disables it. */
 export interface CallInfo {
 	step: "plan" | "answer";
 	model?: string;
+	/** Which setting chose the model (retrievalModelSetting). */
+	modelSource?: RetrievalModelSource;
 	level?: string;
 	ms: number;
 	costUsd: number;
@@ -264,6 +305,7 @@ export interface CallInfo {
 export class RetrievalConversation {
 	private model: Any = null;
 	private level: string | undefined;
+	private source: RetrievalModelSource | undefined;
 	readonly calls: CallInfo[] = [];
 	readonly decisions: NeedDecision[] = [];
 	private readonly trace = memoryTraceEnabled();
@@ -277,10 +319,12 @@ export class RetrievalConversation {
 		try {
 			if (!this.model) {
 				const picked = await retrievalModel(this.ctx);
-				if (!picked) throw new Error("no retrieval model");
+				this.source = info.modelSource = picked.source;
+				if (!picked.model) throw new Error(picked.error);
 				this.model = picked.model;
 				this.level = picked.level;
 			}
+			info.modelSource = this.source;
 			info.model = `${this.model.provider}/${this.model.id}`;
 			// The planner runs at the lowest level the model supports: it only extracts keywords in the background.
 			// A model that gets no level for the answer call gets none here either.
