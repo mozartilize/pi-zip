@@ -217,7 +217,7 @@ The judge classifies tool outputs to optimize folding order.
   This covers `path`, `file_path`, batched `paths`, and MCP `args` supplied as an object or JSON string.
   The judge excludes these reads from early-only scoring batches. Regular-age, old-turn, pause and rescue eligibility,
   and lookup of cited folded outputs, remain unchanged.
-- **Deterministic supersession:** Outputs superseded by identical calls or later file edits become `cold` without model calls.
+- **Deterministic supersession:** Outputs superseded by identical calls or full-file overwrites (`write`) become `cold` without model calls. Targeted `edit` calls do not supersede prior reads of the edited file so active edits do not trigger early folding at age 10.
 - **Failure handling:** Two consecutive failures disable the judge for the rest of the run.
   Verdicts expire after 20 requests.
 

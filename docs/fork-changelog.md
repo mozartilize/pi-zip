@@ -4,6 +4,10 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- Targeted `edit` calls no longer deterministically supersede prior reads of the same path as fixed `cold` in the judge.
+  Only full-file overwrites (`write`) and identical repeated calls supersede deterministically; reads of edited files stay
+  eligible for the judge model instead of early-folding at age 10 while still being worked on. Lookup cues (`lookupRefs`)
+  still treat both `edit` and `write` as invalidating pre-edit reads.
 - A judge `cold` verdict no longer folds a read of an agent instruction file (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`, `copilot-instructions.md`, `*.instructions.md`) at age 10; it folds at the regular age. In recent sessions the
   model recalled early-folded `SKILL.md` outputs 11 times. The fold decision records the reason `instruction-file`.

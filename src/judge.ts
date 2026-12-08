@@ -110,8 +110,11 @@ export function pathsIn(text: string, cwd: string): string[] {
 	return out;
 }
 
-/** Tools that change the file at their path. */
+/** Tools that change the file at their path (used by lookup cues so stale pre-edit reads are not suggested as current state). */
 export const WRITERS = new Set(["edit", "write"]);
+/** Full-file overwrites: supersede earlier reads of that path. Targeted edits leave the rest of a read active while the file is being
+ *  edited, so they must not stamp the whole read as fixed cold and fold it early at age 10; the judge decides instead. */
+const OVERWRITERS = new Set(["write"]);
 
 const stable = (v: Any): string => (Array.isArray(v) ? `[${v.map(stable).join(",")}]`
 	: v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}` : JSON.stringify(v) ?? "null");
@@ -183,7 +186,7 @@ export class BoundaryIndex {
 			if (!isError) {
 				for (const old of this.byCall.get(callKey) ?? []) { this.superseded.set(old, h); newlySuperseded.push(old); }
 				this.byCall.set(callKey, []);
-				if (loc && WRITERS.has(tool)) {
+				if (loc && OVERWRITERS.has(tool)) {
 					for (const old of this.byPath.get(loc) ?? []) { this.superseded.set(old, h); newlySuperseded.push(old); }
 					this.byPath.set(loc, []);
 				}
@@ -237,7 +240,8 @@ function diffMapKeys(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, stri
 /**
  * Outputs that a later successful call made obsolete, mapped to the handle of that call. Exact rules only, no model:
  * - The same tool with the same arguments ran again: the newer output is the current one.
- * - An edit or write changed the file at the output's full path: the older output shows content that is gone.
+ * - A write replaced the file at the output's full path: the older output shows content that is gone. Targeted edits do not supersede
+ *   prior reads of that path (only exact call repeats supersede via identical tool+args).
  * A later call that failed supersedes nothing. A read of another range of the same file is not a repeat.
  */
 export function supersededOutputs(blocks: readonly Block[], calls: Calls, cwd: string): Map<string, string> {
@@ -250,7 +254,7 @@ export function supersededOutputs(blocks: readonly Block[], calls: Calls, cwd: s
 		if (!b.msg.isError) {
 			for (const old of byCall.get(key) ?? []) out.set(old, h);
 			byCall.set(key, []);
-			if (loc && WRITERS.has(tool)) { for (const old of byPath.get(loc) ?? []) out.set(old, h); byPath.set(loc, []); }
+			if (loc && OVERWRITERS.has(tool)) { for (const old of byPath.get(loc) ?? []) out.set(old, h); byPath.set(loc, []); }
 		}
 		byCall.get(key)?.push(h) ?? byCall.set(key, [h]);
 		if (loc) byPath.get(loc)?.push(h) ?? byPath.set(loc, [h]);

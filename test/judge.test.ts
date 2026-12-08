@@ -219,14 +219,14 @@ describe("evidence rows and supersession", () => {
 		expect(dupText).toContain("repeated head+tail");
 	});
 
-	test("exact repeats and successful writes supersede; failures, other ranges and recall do not", () => {
+	test("exact repeats and successful full writes supersede; targeted edits, failures, other ranges and recall do not", () => {
 		const entries = [U("u1", "go"),
 			...round("c1", "read", { path: "/w/a.ts" }),
 			...round("c2", "read", { path: "/w/a.ts", offset: 50 }),
 			...round("c3", "bash", { command: "npm test" }),
 			...round("c4", "edit", { path: "/w/a.ts", oldText: "a", newText: "b" }, true),
 			...round("c5", "bash", { command: "npm test" }),
-			...round("c6", "edit", { path: "/w/a.ts", oldText: "a", newText: "b" }),
+			...round("c6", "edit", { path: "/w/a.ts", oldText: "a", newText: "b" }), // targeted edit: supersedes exact repeat c4, not reads c1/c2
 			...round("c7", "read", { path: "/w/b.ts" }),
 			...round("c8", "read", { path: "/w/b.ts" }, true),
 			...round("c9", "zip_recall", { handle: "x" }),
@@ -234,10 +234,33 @@ describe("evidence rows and supersession", () => {
 			...round("c11", "grep", { pattern: "x", path: "/w" }),
 			...round("c12", "grep", { path: "/w", pattern: "x" }),
 			...round("c13", "bash", { command: "npm test -- a" }),
+			...round("c14", "read", { path: "/w/d.ts" }),
+			...round("c15", "read", { path: "/w/d.ts", offset: 50 }),
+			...round("c16", "write", { path: "/w/d.ts", content: "bad" }, true), // failed write supersedes nothing
+			...round("c17", "write", { path: "/w/d.ts", content: "full rewrite" }), // full overwrite supersedes c14, c15, c16
 			A("end")];
 		const bs = buildBlocks(entries), r = (id: string) => handleFor(`r-${id}`);
 		const got = supersededOutputs(bs, toolCallIndex(bs), "/w");
-		expect(Object.fromEntries(got)).toEqual({ [r("c3")]: r("c5"), [r("c1")]: r("c6"), [r("c2")]: r("c6"), [r("c4")]: r("c6"), [r("c11")]: r("c12") });
+		expect(Object.fromEntries(got)).toEqual({
+			[r("c3")]: r("c5"), [r("c4")]: r("c6"), [r("c11")]: r("c12"),
+			[r("c14")]: r("c17"), [r("c15")]: r("c17"), [r("c16")]: r("c17"),
+		});
+	});
+
+	test("a targeted edit does not stamp a prior read as fixed cold for early folding; a full write still does", () => {
+		const entries = longTurn(24); // r12 age=13, r13 age=12; r22 age=3, r23 age=2
+		Object.assign(entries.find((e) => e.sourceEntry.id === "a12").messages[0].content[1], { name: "tilth_read", arguments: { path: "src/plugin.ts" } });
+		Object.assign(entries.find((e) => e.sourceEntry.id === "a13").messages[0].content[1], { name: "tilth_read", arguments: { path: "src/aws.ts" } });
+		Object.assign(entries.find((e) => e.sourceEntry.id === "a22").messages[0].content[1], { name: "edit", arguments: { path: "src/plugin.ts", oldText: "a", newText: "b" } });
+		Object.assign(entries.find((e) => e.sourceEntry.id === "a23").messages[0].content[1], { name: "write", arguments: { path: "src/aws.ts", content: "new" } });
+		const bs = buildBlocks(entries), r = rig();
+		r.run(25, bs, 1000, { cwd: "/w" }); // below pressure: only deterministic fixed verdicts apply
+		const verdicts = r.judge.labels(25, latestUserText(bs));
+		expect(verdicts?.get(h(12))).toBeUndefined(); // edited file's read stays unscored for the judge LLM
+		expect(verdicts?.get(h(13))).toBe("cold"); // overwritten file's read is deterministically cold
+		const p = planContext(entries, plannerOpts(entries, { cwd: "/w", coldCap: 4000, earlyFoldAge: 10, inturnAge: 60, verdicts }));
+		expect(p?.folds.map((f) => f.entryId)).toEqual(["r13"]);
+		expect(p?.folds[0].earlyFold).toEqual({ minAge: 10, regularAge: 60 });
 	});
 
 	test("superseded outputs are cold below every gate, never sent, and a late model reply cannot replace them", async () => {
