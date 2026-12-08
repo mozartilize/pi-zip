@@ -51,7 +51,7 @@ const mutants = [
 		name: "failed-narrative-recorded-lost",
 		pattern: "a narrative that fails",
 		check: "expect(received).toHaveLength(expected)",
-		edit: (source: string) => rep(source, "this.record({ head, key, cut: c, usd, model, ...(c.llmOk || c.costUsd > 0 ? {} : { estimated: true }) });", "this.record({ head, key, model, ...(c.llmOk ? { cut: c } : { lost: \"failed\", estimated: c.costUsd === 0 }), usd });"),
+		edit: (source: string) => rep(source, "this.record({ head, key, cut: c, usd, model, ...(reported ? {} : { estimated: true }) });", "this.record({ head, key, model, ...(c.llmOk ? { cut: c } : { lost: \"failed\", estimated: c.costUsd === 0 }), usd });"),
 	},
 	{
 		name: "failed-narrative-final-for-every-model",
@@ -100,6 +100,54 @@ const mutants = [
 		pattern: "refuses effort none",
 		check: "a narrative refused for its reasoning effort is retried with low effort",
 		edit: (source: string) => rep(source, "if (!low && model.reasoning && EFFORT_REFUSED_RE.test(lastErr) && !signal.aborted) {", "if (false) {"),
+	},
+	// a configured summary model (PI_ZIP_SUMMARY_MODEL): no session-model retry, the cut reply's complete part, the user told, final for all
+	{
+		name: "summary-writer-falls-back-to-session",
+		file: "summary.ts",
+		test: "test/fork-pi-integration.test.ts",
+		pattern: "configured summary model cut at its output cap",
+		check: "a configured summary model that fails is not replaced by the session model",
+		edit: (source: string) => rep(source, "\treturn { ...(await completeOn(ctx, w.model, w.level, prompt, ownSignal, outputCap)), ...tag };",
+			"\tconst first = await completeOn(ctx, w.model, w.level, prompt, ownSignal, outputCap);\n\treturn first.ok || !w.ref ? { ...first, ...tag } : { ...(await completeOn(ctx, ctx.model, undefined, prompt, ownSignal, outputCap)), ...tag };"),
+	},
+	{
+		name: "cut-reply-discarded",
+		file: "summary-v3.ts",
+		test: "test/fork-pi-integration.test.ts",
+		pattern: "configured summary model cut at its output cap",
+		check: "a reply cut at the cap keeps its complete operations",
+		edit: (source: string) => rep(source, "salvaged = salvageV3Reply(r.partial);", ""),
+	},
+	{
+		name: "cut-reply-not-told",
+		test: "test/fork-pi-integration.test.ts",
+		pattern: "configured summary model cut at its output cap",
+		check: "the user is told the summary call stopped at its cap",
+		edit: (source: string) => rep(source, "this.summaryNotice(c, this.liveCtx ?? ctx);", ""),
+	},
+	{
+		name: "writer-fallback-not-final",
+		file: "core.ts",
+		test: "test/fork-pi-integration.test.ts",
+		pattern: "configured summary model cut at its output cap",
+		check: "a configured summary model's fallback is final for every session model",
+		edit: (source: string) => rep(source, " && !a.cut.writer) continue;", ") continue;"),
+	},
+	{
+		name: "switch-retries-configured-writer",
+		file: "model-switch.ts",
+		test: "test/fork-pi-integration.test.ts",
+		pattern: "failed at the switch is not called again",
+		check: "a failed configured summary model is not called again for the same cut",
+		edit: (source: string) => rep(source, "!w.cut.llmOk && !w.cut.writer && ", "!w.cut.llmOk && "),
+	},
+	{
+		name: "summary-eval-not-logged",
+		test: "test/fork-pi-integration.test.ts",
+		pattern: "configured summary model cut at its output cap",
+		check: "every produced summary is logged for evaluation",
+		edit: (source: string) => rep(source, "this.summaryEval(c, key, model, p.scale.c, rejected);", ""),
 	},
 	// 0.4.6: the idle door (on by default)
 	{

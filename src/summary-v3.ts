@@ -11,16 +11,20 @@
 //   ACK_MAX_CHARS are never folded: this bounds the cost of a wrong judgement; it is not a classifier.
 // - The digest is a list of numbered items. The code carries every item; the model only adds, edits, moves or drops items by number,
 //   and a drop needs a reason. An item that no operation names stays word for word, so a model that forgets an item cannot lose it.
-//   A failed call keeps the whole previous digest, marked possibly stale.
+//   A failed call keeps the whole previous digest, marked possibly stale. A reply that stopped early (the output cap, the time limit)
+//   updates only the sections it finished; the others are marked stale. While any part of the digest is stale, the summary carries
+//   the activity since it, extracted without a model (src/activity.ts); the next call that updates the whole digest folds it in.
 // - Intent quotes are exact NFC spans of user requests. They are checked against the raw branch, so a digested request still
 //   supplies verbatim intent. A quote from a request the model judged go-ahead only is refused (assent alone is no intent; what was
 //   approved belongs in an open-work item). A quote may name the digest item it is about (`about iN`), which gives its scope.
 // Section order puts the stable system picture first and the open work and current intent last, where a reader looks for what to do.
+import { activityStats, buildActivity, parseActivity, renderActivity } from "./activity.ts";
 import { blockTime, cdAliases, handleFor, RECALL_TOOL } from "./fold-format.ts";
 import { type Block, type Cut, NARRATIVE_CALL_MAX, type PlanResult } from "./plan.ts";
 import { branchRequests, type BranchRequest } from "./recall-extended.ts";
 import { type FileRecall, fileRecallHow } from "./recallfile.ts";
 import { skillReference } from "./skill-reference.ts";
+import { type NarrativeStop, summaryWriter } from "./summary.ts";
 import { addUsage, bashCommands, complete, excerpt, parseSummary, PREV_NARRATIVE_CHARS, previousNarrative, REASONING_QUALIFICATION, reasoningInput, serialize } from "./summary-engine.ts";
 import {
 	collectExecutions, type EvidenceProposal, evidenceQuotes, formatExecutionRecord, formatRequestExcerpt, type IntentProposal, intentQuotesOf,
@@ -60,8 +64,13 @@ const HEADS: Record<DigestKey, string> = {
 const EVIDENCE_HEAD = "## Key evidence — tool observations the digest rests on";
 const REQUESTS_HEAD = "## Requests — user said (older requests are digested above; recall returns their exact text)";
 const INTENT_HEAD = "## Current intent — selected user quotes, scope not inferred";
+/** Carried only while the digest is stale: what the conversation since the digest did, extracted without a model (src/activity.ts). */
+const ACTIVITY_HEAD = "## Activity since the digest — extracted from tool calls, not reviewed; the digest above may miss it; a user turn shows its request number";
+const ACTIVITY_INDENT = "  ";
 const ALIASES_PREFIX = "Command directory aliases: ";
-const DIGEST_RE = /^Digest: (?:as of (.+)|carried forward(?: from ([^;]*))?; possibly stale: (.*)|time unknown)$/;
+const UNKNOWN_TIME = "time unknown";
+// "as of X" (current), "as of X; possibly stale: Y" (part of it updated at X), "carried forward [from X]; possibly stale: Y" (none of it updated)
+const DIGEST_RE = /^Digest: (?:as of (.+?)(?:; possibly stale: (.*))?|carried forward(?: from ([^;]*))?; possibly stale: (.*)|time unknown)$/;
 const RANGE_RE = /^- R(\d+)(?:–R(\d+))? (digested|go-ahead only) \((\d+) requests?\b[^)]*\);/;
 const REQ_HEAD_RE = /^- (?:R(\d+)|legacy R(\d+)|legacy request)(?: · handle ([0-9a-z]{10}))?((?: · (?:skill references|source incomplete|emergency excerpt|original \d+ chars))*)$/;
 const INTENT_ROW_RE = /^- R(\d+) · source ([0-9a-z]{10})(?: · about i(\d+))?$/;
@@ -227,6 +236,10 @@ export interface V3State {
 	digest: Digest;
 	digestAt?: string;
 	digestStale?: string;
+	/** digestAt is when the digest was last (partly) updated; set when some sections were not updated then (digestStale says which) */
+	digestPartial?: boolean;
+	/** renderActivity text: present while the digest is stale */
+	activity?: string;
 	intents: V3Intent[];
 	aliases: Map<string, string>; // dir -> alias
 	rows: V3Row[]; // oldest first; legacy rows (number 0) first
@@ -257,7 +270,9 @@ const rangeRow = (g: V3Range, file?: FileRecall) => {
 };
 
 const digestLine = (s: V3State) =>
-	s.digestStale !== undefined
+	s.digestStale !== undefined && s.digestPartial
+		? `Digest: as of ${s.digestAt ?? UNKNOWN_TIME}; possibly stale: ${clip(s.digestStale, 160)}`
+		: s.digestStale !== undefined
 		? `Digest: carried forward${s.digestAt ? ` from ${s.digestAt}` : ""}; possibly stale: ${clip(s.digestStale, 120)}`
 		: s.digestAt ? `Digest: as of ${s.digestAt}` : "Digest: time unknown";
 
@@ -290,6 +305,8 @@ export function renderV3(s: V3State, file?: FileRecall): string {
 		section("tests"),
 		[EVIDENCE_HEAD, ...(s.evidence.length ? s.evidence : [NONE])].join("\n"),
 		[REQUESTS_HEAD, ...(rows.length ? rows : [NONE])].join("\n"),
+		// indented, so none of its lines (a quoted heading, say) reads as structure
+		...(s.activity?.trim() ? [[ACTIVITY_HEAD, ...s.activity.trim().split("\n").map((l) => (l ? ACTIVITY_INDENT + l : l))].join("\n")] : []),
 		section("open"),
 		[INTENT_HEAD, ...(intents.length ? intents : [NONE])].join("\n"),
 	].join("\n\n");
@@ -300,9 +317,10 @@ export function parseSummaryV3(text: string | null): V3State | null {
 	if (!text || !text.trimStart().startsWith(SUMMARY_V3_MARK)) return null;
 	const st: V3State = { digest: emptyDigest(), intents: [], aliases: new Map(), rows: [], evidence: [] };
 	const headKey = new Map<string, DigestKey>(DIGEST_KEYS.map((k) => [HEADS[k], k]));
-	type Sec = "" | DigestKey | "evidence" | "requests" | "intent";
+	type Sec = "" | DigestKey | "evidence" | "requests" | "intent" | "activity";
 	let sec: Sec = "";
 	const body = new Map<DigestKey, string[]>();
+	const activity: string[] = [];
 	let req: V3Request | null = null, reqLines: string[] = [];
 	let intent: V3Intent | null = null, intentLines: string[] = [];
 	let group: string[] = [];
@@ -328,7 +346,7 @@ export function parseSummaryV3(text: string | null): V3State | null {
 	for (const l of text.split("\n")) {
 		if (l.startsWith("## ")) {
 			const k = headKey.get(l);
-			const next: Sec | undefined = k ?? (l === EVIDENCE_HEAD ? "evidence" : l === REQUESTS_HEAD ? "requests" : l === INTENT_HEAD ? "intent" : undefined);
+			const next: Sec | undefined = k ?? (l === EVIDENCE_HEAD ? "evidence" : l === REQUESTS_HEAD ? "requests" : l === INTENT_HEAD ? "intent" : l === ACTIVITY_HEAD ? "activity" : undefined);
 			if (next !== undefined) {
 				flushAll();
 				sec = next;
@@ -338,10 +356,15 @@ export function parseSummaryV3(text: string | null): V3State | null {
 		if (sec === "") {
 			const d = DIGEST_RE.exec(l);
 			if (d) {
-				if (d[1]) st.digestAt = d[1];
-				else if (d[3] !== undefined) {
-					st.digestStale = d[3];
-					if (d[2]) st.digestAt = d[2];
+				if (d[1]) {
+					if (d[1] !== UNKNOWN_TIME || d[2] === undefined) st.digestAt = d[1];
+					if (d[2] !== undefined) {
+						st.digestStale = d[2];
+						st.digestPartial = true;
+					}
+				} else if (d[4] !== undefined) {
+					st.digestStale = d[4];
+					if (d[3]) st.digestAt = d[3];
 				}
 			} else if (l.startsWith(ALIASES_PREFIX)) {
 				for (const pair of l.slice(ALIASES_PREFIX.length).split(/, (?=[a-z]{1,3}=)/)) {
@@ -385,6 +408,10 @@ export function parseSummaryV3(text: string | null): V3State | null {
 			} else if (intent && l.startsWith(QUOTE)) intentLines.push(l);
 			continue;
 		}
+		if (sec === "activity") {
+			activity.push(l.startsWith(ACTIVITY_INDENT) ? l.slice(ACTIVITY_INDENT.length) : l);
+			continue;
+		}
 		if (sec === "evidence") {
 			if (l.startsWith("- ")) {
 				flushGroup();
@@ -395,6 +422,8 @@ export function parseSummaryV3(text: string | null): V3State | null {
 		body.set(sec, [...(body.get(sec) ?? []), l]);
 	}
 	flushAll();
+	const act = activity.join("\n").trim();
+	if (act) st.activity = act;
 	// numbered items; a section written without numbers (an earlier v3 text) is split and numbered after the highest number
 	const legacy: DigestKey[] = [];
 	for (const k of DIGEST_KEYS) {
@@ -420,9 +449,9 @@ export function parseSummaryV3(text: string | null): V3State | null {
 
 /** The digest a new narrative call starts from. A v2 summary's epoch prose becomes the decisions to digest and its state the open work;
  *  an older or foreign summary's narrative becomes the decisions (its head and tail when long). */
-export function previousDigest(previous: string | null): { digest: Digest; intents: string[]; at?: string } {
+export function previousDigest(previous: string | null): { digest: Digest; intents: string[]; at?: string; activity?: string } {
 	const v3 = parseSummaryV3(previous);
-	if (v3) return { digest: copyDigest(v3.digest), intents: v3.intents.map((i) => i.quote), ...(v3.digestAt ? { at: v3.digestAt } : {}) };
+	if (v3) return { digest: copyDigest(v3.digest), intents: v3.intents.map((i) => i.quote), ...(v3.digestAt ? { at: v3.digestAt } : {}), ...(v3.activity ? { activity: v3.activity } : {}) };
 	const digest = emptyDigest();
 	// an older summary's prose is split into numbered decisions (the call can move each item to its section) and its state into open work
 	const migrate = (prose: string, open: string) => {
@@ -455,8 +484,12 @@ export interface PrepareV3Options {
 	/** The narrative's operations on the previous digest. Absent or empty: the previous digest is kept as it was. */
 	ops?: readonly DigestOp[];
 	digestAt?: string;
-	/** Set when the narrative call failed: the previous digest is carried forward, marked possibly stale. */
+	/** Set when the narrative call failed: the previous digest is carried forward, marked possibly stale. With `staleSections`, the call
+	 *  stopped early: `ops` (its complete part) are applied, `digestAt` is when, and only the listed sections are stale. */
 	digestStale?: string;
+	staleSections?: readonly DigestKey[];
+	/** renderActivity text for the stale digest (absent: none; a successful call folds the previous one into the digest). */
+	activity?: string;
 	/** Absent: the previous intents are kept as they were written (they were checked then). `about`: a digest item number. */
 	proposedIntents?: (IntentProposal & { about?: number })[];
 	proposedEvidence?: EvidenceProposal[];
@@ -625,7 +658,8 @@ export function prepareV3(o: PrepareV3Options): PreparedV3 {
 	}
 	rows = windowRows(rows, Infinity, ack, recallable);
 	// the digest: the previous items with the model's operations applied; a failed call applies none
-	const { digest, ...opStats } = applyDigestOps(before.digest, o.digestStale === undefined ? o.ops ?? [] : []);
+	const partial = o.digestStale !== undefined && !!o.staleSections;
+	const { digest, ...opStats } = applyDigestOps(before.digest, o.digestStale === undefined || partial ? o.ops ?? [] : []);
 	// intents: exact spans of this slice's requests or of the requests that previous intents quote (as the prompt says), taken from the
 	// raw branch first (a digested request still holds the user's words). A request judged go-ahead only (now or by an earlier call) is
 	// no source: assent alone states no intent. Without the source limit an older request with the same words would match instead.
@@ -673,7 +707,10 @@ export function prepareV3(o: PrepareV3Options): PreparedV3 {
 	return {
 		state: {
 			digest,
-			...(stale === undefined ? (o.digestAt ? { digestAt: o.digestAt } : {}) : { ...(prevAt ? { digestAt: prevAt } : {}), digestStale: stale }),
+			...(stale === undefined ? (o.digestAt ? { digestAt: o.digestAt } : {})
+				: partial ? { ...(o.digestAt ? { digestAt: o.digestAt } : {}), digestStale: stale, digestPartial: true }
+				: { ...(prevAt ? { digestAt: prevAt } : {}), digestStale: stale }),
+			...(o.activity?.trim() ? { activity: o.activity.trim() } : {}),
 			intents,
 			aliases,
 			rows,
@@ -725,7 +762,9 @@ export interface SummaryV3 {
 		/** sections over V3_SECTION_CHARS after the call */
 		sectionsOverBudget: DigestKey[];
 		truncatedRequestCount: number;
-		tokens: { digest: number; evidence: number; requests: number; intent: number; total: number };
+		tokens: { digest: number; evidence: number; requests: number; intent: number; activity: number; total: number };
+		/** the activity section was left out to fit the room */
+		activityOmitted?: boolean;
 	};
 }
 
@@ -733,7 +772,7 @@ export interface SummaryV3 {
  * Fit the prepared summary. The base is the digest, the intents, the newest `recent` substantive requests, this slice's evidence and
  * the evidence that the digest names. Up to `soft`, the free room is filled: older requests (newest first) take up to REQUEST_SHARE of
  * it, then the evidence carried from earlier summaries (newest first), then more requests.
- * Above `hard` (the most the compacted view can take), in this order: evidence (oldest first), the oldest resident requests that the
+ * Above `hard` (the most the compacted view can take), in this order: evidence (oldest first), the extracted activity, the oldest resident requests that the
  * branch can return (they become digested ranges; the newest stays), the intent quotes, the digest sections (clipped, then omitted:
  * discarded, tests, architecture, decisions, open), then the resident requests are excerpted. If it still does not fit:
  * `request-budget-overflow`.
@@ -778,6 +817,12 @@ export function renderSummaryV3(prep: PreparedV3, opts: { soft: number; hard: nu
 	}
 	while (s.evidence.length && size() > hard) s.evidence.shift();
 	const evidenceDropped = pool.length - s.evidence.length;
+	// the extracted activity goes before any request or digest item: it is not reviewed, and recall still returns its sources
+	let activityOmitted = false;
+	if (s.activity && size() > hard) {
+		s.activity = undefined;
+		activityOmitted = true;
+	}
 	const eligible = (r: V3Request) => r.number > 0 && !r.legacyNumber && !!r.handle && prep.recallable.get(r.number) === r.handle;
 	while (size() > hard) {
 		const resident = s.rows.flatMap((r, i) => ("request" in r ? [i] : []));
@@ -840,11 +885,13 @@ export function renderSummaryV3(prep: PreparedV3, opts: { soft: number; hard: nu
 			opsDropped: prep.ops.dropped.map((d) => ({ id: d.id, reason: clip(d.reason, 200), text: clip(d.text, 120) })),
 			sectionsOverBudget: DIGEST_KEYS.filter((k) => sectionChars(prep.state.digest[k]) > V3_SECTION_CHARS[k]),
 			truncatedRequestCount: s.rows.filter((r) => "request" in r && r.request.emergencyExcerpt).length,
+			...(activityOmitted ? { activityOmitted } : {}),
 			tokens: {
 				digest: tok4(digestText(s.digest)),
 				evidence: tok4(s.evidence.join("\n")),
 				requests: tok4(s.rows.map((r) => ("range" in r ? rangeRow(r.range, opts.file) : requestRow(r.request))).join("\n")),
 				intent: tok4(s.intents.map((i) => i.quote).join("\n")),
+				activity: tok4(s.activity ?? ""),
 				total,
 			},
 		},
@@ -878,8 +925,14 @@ export interface V3Reply {
 /** The parts of a v3 narrative reply. null: the reply has no section marker (it cannot be told which section a line belongs to).
  *  Digest operations keep the order of the reply (an ADD's number may be asked for, and intents may refer to it). */
 export function parseV3Reply(text: string): V3Reply | null {
+	return parseV3Parts(text)?.reply ?? null;
+}
+
+/** parseV3Reply, with the section markers in the order the reply wrote them and the section each operation was written under. */
+function parseV3Parts(text: string): { reply: V3Reply; order: string[]; opSection: string[] } | null {
 	const parts = new Map<string, string[]>();
 	const ops: DigestOp[] = [];
+	const order: string[] = [], opSection: string[] = [];
 	let malformed = 0, sec = "", cur: DigestOp | null = null;
 	const keyOf = new Map(DIGEST_KEYS.map((k) => [MARKERS[k], k]));
 	for (const l of text.split("\n")) {
@@ -887,6 +940,7 @@ export function parseV3Reply(text: string): V3Reply | null {
 		if (mark) {
 			sec = mark[1].toUpperCase();
 			if (!parts.has(sec)) parts.set(sec, []);
+			order.push(sec);
 			cur = null;
 			continue;
 		}
@@ -902,8 +956,10 @@ export function parseV3Reply(text: string): V3Reply | null {
 				: verb === "EDIT" ? { op: "edit", id, text: rest }
 				: verb === "MOVE" ? { op: "move", id, section: k, ...(rest ? { text: rest } : {}) }
 				: { op: "drop", id, reason: rest };
-			if (cur) ops.push(cur);
-			else malformed++;
+			if (cur) {
+				ops.push(cur);
+				opSection.push(sec);
+			} else malformed++;
 		} else if (/^\s{2,}\S/.test(l) && cur) {
 			if (cur.op === "drop") cur.reason += ` ${l.trim()}`;
 			else cur.text = cur.text === undefined ? l.trim() : `${cur.text}\n${l.trim()}`;
@@ -921,7 +977,58 @@ export function parseV3Reply(text: string): V3Reply | null {
 		} catch { /* a malformed proposal adds no record */ }
 	}
 	const acknowledgements = [...new Set((parts.get("ACKNOWLEDGEMENTS") ?? []).flatMap((l) => [...l.matchAll(/(?<![0-9a-z])[0-9a-z]{10}(?![0-9a-z])/g)].map((m) => m[0])))];
-	return { ops, malformed, ...(parts.has("INTENT") ? { intent: intentsOf(parts.get("INTENT")!) } : {}), acknowledgements, evidence };
+	return { reply: { ops, malformed, ...(parts.has("INTENT") ? { intent: intentsOf(parts.get("INTENT")!) } : {}), acknowledgements, evidence }, order, opSection };
+}
+
+/** What a reply that stopped early (the output cap, the time limit) can still give. `stale`: digest sections it did not finish. The
+ *  rest is for the ledger: the section it stopped in, the operations it wrote, and what was set aside and why. */
+export interface SalvagedReply {
+	reply: V3Reply;
+	stale: DigestKey[];
+	kept: number;
+	dropped: number;
+	stoppedIn: string; // the reply's last section marker (OPEN, DECISIONS, ..., INTENT, EVIDENCE)
+	parsed: number; // operations in the complete lines
+	lastCut?: DigestOp; // the unfinished section's last operation, set aside
+	unbacked: DigestOp[]; // DROPs naming an item the kept part never wrote
+	intentIgnored: boolean; // an unfinished INTENT section, set aside
+}
+
+/**
+ * The complete part of a reply that stopped early. Lines are read up to the last complete one. The section it stopped in is unfinished:
+ * its digest operations are kept except the last one (its text may be cut), and an unfinished INTENT section is ignored (a
+ * reply's intents replace the previous ones, so a cut list would drop the quotes it did not reach). A DROP whose reason names another
+ * item ("merged into iM", "superseded by iM") is kept only when the reply also wrote an operation on every item it names, or finished
+ * every digest section: otherwise what replaced it may be in the part that was cut, and the item is kept. Null: no section marker was
+ * reached, or nothing usable was written.
+ */
+export function salvageV3Reply(text: string): SalvagedReply | null {
+	const lines = String(text ?? "").split("\n");
+	if (!text.endsWith("\n")) lines.pop(); // the line it stopped in
+	const parsed = parseV3Parts(lines.join("\n"));
+	if (!parsed?.order.length) return null;
+	const { reply, order, opSection } = parsed;
+	const last = order.at(-1)!;
+	const finished = new Set(order.slice(0, -1));
+	const keyOf = new Map(DIGEST_KEYS.map((k) => [MARKERS[k], k]));
+	const cutAt = reply.ops.length - 1;
+	const lastCut = cutAt >= 0 && opSection[cutAt] === last && keyOf.has(last) ? reply.ops[cutAt] : undefined;
+	let ops = lastCut ? reply.ops.slice(0, -1) : reply.ops;
+	const stale = DIGEST_KEYS.filter((k) => !finished.has(MARKERS[k]));
+	// with every digest section finished, no operation on a digest item can be in the cut part: every DROP is kept
+	const touched = new Set(ops.flatMap((o) => (o.op === "add" ? (o.id ? [o.id] : []) : o.op === "drop" ? [] : [o.id])));
+	const unbacked: DigestOp[] = [];
+	if (stale.length) ops = ops.filter((o) => {
+		if (o.op !== "drop" || [...o.reason.matchAll(/(?<![0-9a-z])i(\d+)(?![0-9a-z])/gi)].every((m) => touched.has(Number(m[1])))) return true;
+		unbacked.push(o);
+		return false;
+	});
+	const dropped = reply.ops.length - ops.length;
+	const { intent, ...rest } = reply;
+	const intentIgnored = !!intent && !finished.has("INTENT");
+	const out: V3Reply = { ...rest, ops, ...(intent && !intentIgnored ? { intent } : {}) };
+	if (!ops.length && stale.length === DIGEST_KEYS.length && !out.intent && !out.evidence.length && !out.acknowledgements.length) return null;
+	return { reply: out, stale, kept: ops.length, dropped, stoppedIn: last, parsed: reply.ops.length, ...(lastCut ? { lastCut } : {}), unbacked, intentIgnored };
 }
 
 /** INTENT lines: - "exact words" → iN (the arrow and number are optional). */
@@ -934,7 +1041,18 @@ export function intentsOf(lines: readonly string[]): { quote: string; about?: nu
 }
 
 /** The prompt of the v3 narrative call. */
-export function v3Prompt(conversation: string, previous: Digest, previousIntents: readonly string[], budgets: Readonly<Record<DigestKey, number>> = V3_SECTION_CHARS): string {
+/** The order a reply writes the digest sections in: a reply that stops early (salvageV3Reply) loses the last ones, so what the next
+ *  turn most needs comes first (open work, then rulings and decisions). Rendering keeps DIGEST_KEYS order. */
+const REPLY_ORDER: readonly DigestKey[] = ["open", "decisions", "tests", "discarded", "architecture"];
+const REPLY_HINTS: Record<DigestKey, string> = {
+	architecture: "the system as it stands now: components, key files and what each does, data flow",
+	decisions: "settled decisions with a one-line rationale, user rulings and constraints, invariants, causes established by evidence, exact values later work depends on",
+	discarded: "approaches that were tried and failed, or that the user rejected, each with the reason, so that later work does not retry them",
+	tests: `verification status: the newest full-suite totals with the command; which failures existed before the work (baseline) and which are new regressions; "unknown" for what the conversation does not show`,
+	open: "still-open todos, next steps and blockers; drop one only when this slice shows it completed or superseded",
+};
+
+export function v3Prompt(conversation: string, previous: Digest, previousIntents: readonly string[], budgets: Readonly<Record<DigestKey, number>> = V3_SECTION_CHARS, previousActivity?: string): string {
 	const hasItems = DIGEST_KEYS.some((k) => previous[k].some((i) => i.id > 0));
 	const next = maxItemId(previous) + 1;
 	const sizeNote = (k: DigestKey) => {
@@ -947,8 +1065,14 @@ export function v3Prompt(conversation: string, previous: Digest, previousIntents
 	return (
 		prevBlock +
 		(previousIntents.length ? `<previous-intent>\n${previousIntents.map((q) => `- "${q}"`).join("\n")}\n</previous-intent>\n\n` : "") +
+		(previousActivity?.trim() ? `<previous-activity>\n${previousActivity.trim()}\n</previous-activity>\n\n` : "") +
 		`<conversation>\n${conversation}\n</conversation>\n\n` +
 		`Update the STATE DIGEST of a long coding session. <previous-digest> (when present) covers everything before this conversation slice; ` +
+		(previousActivity?.trim()
+			? `<previous-activity> is what the conversation between them did, extracted from tool calls without review because an earlier digest update ` +
+				`failed: read it as the start of this slice and fold what still matters into the digest (it is not kept after this summary); ` +
+				`<previous-digest> may lack it. `
+			: "") +
 		`after this summary the next model sees earlier conversation only through this digest, the newest user requests and recall by handle. ` +
 		`The code keeps every item of <previous-digest> word for word unless you name it in an operation, so do not restate unchanged items. ` +
 		`Under each section marker write only operations, one per line; a longer text may continue on lines indented by two spaces:\n` +
@@ -966,12 +1090,9 @@ export function v3Prompt(conversation: string, previous: Digest, previousIntents
 		`Each item states one current fact, decision or task in at most ${ITEM_MAX_CHARS} characters; it is not a diary entry and not a record of ` +
 		`acknowledgements. Never use a bare identifier (a test case or benchmark number, a request number, a model or run code) without a clause ` +
 		`that says what it denotes. A separate deterministic section keeps the newest user requests verbatim and the selected tool evidence, so do ` +
-		`not copy them. A finding that rests on a tool output names it by tool and exact command or path, or by its source label. Output format:\n` +
-		`---ARCHITECTURE---\n(operations on: the system as it stands now: components, key files and what each does, data flow)\n` +
-		`---DECISIONS---\n(operations on: settled decisions with a one-line rationale, user rulings and constraints, invariants, causes established by evidence, exact values later work depends on)\n` +
-		`---DISCARDED---\n(operations on: approaches that were tried and failed, or that the user rejected, each with the reason, so that later work does not retry them)\n` +
-		`---TESTS---\n(operations on: verification status: the newest full-suite totals with the command; which failures existed before the work (baseline) and which are new regressions; "unknown" for what the conversation does not show)\n` +
-		`---OPEN---\n(operations on: still-open todos, next steps and blockers; drop one only when this slice shows it completed or superseded)\n` +
+		`not copy them. A finding that rests on a tool output names it by tool and exact command or path, or by its source label. Output format, ` +
+		`with the sections in this order:\n` +
+		REPLY_ORDER.map((k) => `---${MARKERS[k]}---\n(operations on: ${REPLY_HINTS[k]})\n`).join("") +
 		`---INTENT---\n(the user's own words that state what the user wants now: copy each quote character for character from a user message in this ` +
 		`conversation slice or from <previous-intent>, keeping a previous one only while it still applies. One per line as - "exact words" → iN, ` +
 		`where iN is the digest item (a previous one or one you ADD in this reply) that says what the words are about, for example the open task ` +
@@ -1022,7 +1143,25 @@ export function fitWindow(msgs: Any[], model: Any, c: number, overhead: number):
 	return { msgs: start ? msgs.slice(start) : msgs, omitted: start };
 }
 
-/** The cold summary in format v3 for a planned cut: one narrative call, no tier merges. */
+const opLog = (o: DigestOp) =>
+	`${o.op.toUpperCase()}${o.id ? ` i${o.id}` : ""}${o.op === "add" || o.op === "move" ? ` (${o.section})` : ""}: ${clip(o.op === "drop" ? o.reason : o.text ?? "", 80)}`;
+const tail = (t: string) => t.slice(-300); // where the reply stopped, newlines kept
+/** A salvaged reply as the ledger keeps it: small, and enough to judge later whether setting parts aside lost anything. */
+const salvageLog = (s: SalvagedReply, partial: string) => ({
+	partialChars: partial.length, usable: true, stoppedIn: s.stoppedIn, parsed: s.parsed, kept: s.kept, stale: s.stale,
+	...(s.lastCut ? { lastCut: opLog(s.lastCut) } : {}), ...(s.unbacked.length ? { unbacked: s.unbacked.map(opLog) } : {}),
+	...(s.intentIgnored ? { intentIgnored: true } : {}), cutTail: tail(partial),
+});
+
+const SECTION_NAMES: Record<DigestKey, string> = { architecture: "architecture", decisions: "decisions", discarded: "discarded", tests: "tests", open: "open work" };
+
+/**
+ * The cold summary in format v3 for a planned cut: one narrative call on the summary writer (summaryWriter), no tier merges, no second
+ * call on another model. When the call fails the previous digest is carried, marked possibly stale; when its reply stopped early, its
+ * complete part updates the sections it finished (salvageV3Reply) and only the others are marked stale. Whenever any part of the digest
+ * is stale, the summary carries the slice's activity, extracted without a model (src/activity.ts), merged after the activity an earlier
+ * summary carried; a summary whose call updated the whole digest folds that earlier activity in and carries none.
+ */
 export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal): Promise<Cut> {
 	const t0 = performance.now();
 	const prefix = p.blocks.slice(0, p.cutIdx!);
@@ -1034,12 +1173,16 @@ export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal):
 	let lastAt = 0;
 	for (const b of slice) lastAt = Math.max(lastAt, blockTime(b) ?? 0);
 	const nowWhen = lastAt > 0 ? fmtWhen(lastAt) : undefined;
-	let reply: V3Reply | null = null, error: string | undefined, costUsd = 0, usage: Any, omitted = 0;
-	if (!ctx.model) error = "no current model";
+	let reply: V3Reply | null = null, salvaged: SalvagedReply | null = null, error: string | undefined, costUsd = 0, usage: Any, omitted = 0;
+	let stopped: NarrativeStop | undefined, partialText = "";
+	const writer = await summaryWriter(ctx);
+	const prompt = (conv: string) => v3Prompt(conv, before.digest, before.intents, V3_SECTION_CHARS, before.activity);
+	if (!writer.model) error = writer.error ?? "no current model";
 	else {
 		let conv: string | null = null;
 		try {
-			const fit = fitWindow(reasoningInput(labelledMessages(slice, numbers)).messages, ctx.model, p.scale?.c ?? 1, tok4(v3Prompt("", before.digest, before.intents)));
+			// the slice is fitted to the window of the model that writes the summary, which need not be the session's
+			const fit = fitWindow(reasoningInput(labelledMessages(slice, numbers)).messages, writer.model, p.scale?.c ?? 1, tok4(prompt("")));
 			omitted = fit.omitted;
 			conv = await serialize(fit.msgs);
 			// the digest ops keep every item no operation names, so the model only has to know the older part is not shown
@@ -1048,30 +1191,51 @@ export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal):
 			error = err instanceof Error ? err.message : String(err);
 		}
 		if (conv !== null) {
-			const r = await complete(ctx, v3Prompt(conv, before.digest, before.intents), signal);
+			const r = await complete(ctx, prompt(conv), signal, NARRATIVE_CALL_MAX, writer);
 			costUsd = r.costUsd;
 			usage = addUsage(undefined, r.usage);
-			if (!r.ok || !r.text) error = r.error ?? "empty narrative";
-			else {
+			stopped = r.stopped;
+			if (!r.ok || !r.text) {
+				error = r.error ?? "empty narrative";
+				if (r.partial) {
+					partialText = r.partial;
+					salvaged = salvageV3Reply(r.partial);
+				}
+			} else {
 				reply = parseV3Reply(r.text);
 				if (!reply) error = "reply without section markers";
 			}
 		}
 	}
+	// a reply that stopped early after finishing every digest section (only intents, acknowledgements or evidence were cut) updates the
+	// whole digest: it is used as a reply; its stop is still reported
+	if (salvaged && !salvaged.stale.length) {
+		reply = salvaged.reply;
+		error = undefined;
+	}
+	const partial = !reply && salvaged ? salvaged : null;
+	const used = reply ?? partial?.reply ?? null;
+	const staleWhy = partial ? `${error ?? "n/a"}; sections not updated: ${partial.stale.map((k) => SECTION_NAMES[k]).join(", ")}` : error ?? "n/a";
+	const a0 = performance.now();
+	const activity = reply ? null : attempt(() => buildActivity(slice, { cwd: ctx?.cwd ?? "", previous: parseActivity(before.activity), requests: numbers }), null);
+	const activityMs = Math.round(performance.now() - a0);
 	const prep = prepareV3({
 		prefix: slice,
 		previous: prev,
 		branch,
 		cwd: ctx?.cwd ?? ".",
-		...(reply
+		...(used
 			? {
-					ops: reply.ops,
+					ops: used.ops,
 					...(nowWhen ? { digestAt: nowWhen } : {}),
-					...(reply.intent ? { proposedIntents: reply.intent.map((i) => ({ ...i, role: "user" })) } : {}),
-					proposedEvidence: reply.evidence,
-					acknowledgements: reply.acknowledgements,
+					...(used.intent ? { proposedIntents: used.intent.map((i) => ({ ...i, role: "user" })) } : {}),
+					proposedEvidence: used.evidence,
+					acknowledgements: used.acknowledgements,
 				}
-			: { digestStale: error ?? "n/a" }),
+			: {}),
+		...(reply ? {} : { digestStale: staleWhy }),
+		...(partial ? { staleSections: partial.stale } : {}),
+		...(activity ? { activity: renderActivity(activity) } : {}),
 	});
 	const out = renderSummaryV3(prep, { soft: Math.min(p.summaryTokensPlanned, V3_TARGET_TOKENS), hard: p.summaryRoomTokens ?? Infinity, file: p.fileRecall });
 	return {
@@ -1086,10 +1250,20 @@ export async function buildCutV3(p: PlanResult, ctx: Any, signal?: AbortSignal):
 		costUsd,
 		usage,
 		ms: Math.round(performance.now() - t0),
+		...(writer.ref ? { writer: writer.ref } : {}),
+		...(stopped ? { stopped } : {}),
+		...(salvaged ? { salvaged: { ops: salvaged.kept, stale: salvaged.stale } } : {}),
 		// A summary over the room is still used, never failed as request-budget-overflow (format v2 fails closed to keep its verbatim
 		// requests). Over the room, everything above the minimal form is already dropped and every request stays recallable, so what is
 		// left is the newest request and the headers; the room is then exceeded by the kept part of the view, which no summary size can
 		// fix. Replacing the prefix with this summary still shrinks the view; failing would keep the whole prefix and waste the call.
-		summaryDiagnostics: { ...out.diagnostics, ...(reply ? { opsMalformed: reply.malformed } : {}), ...(out.overflow ? { overRoom: out.overflow } : {}), ...(omitted ? { inputOmitted: omitted } : {}) } as unknown as Record<string, unknown>,
+		summaryDiagnostics: {
+			...out.diagnostics, ...(used ? { opsMalformed: used.malformed } : {}), ...(out.overflow ? { overRoom: out.overflow } : {}), ...(omitted ? { inputOmitted: omitted } : {}),
+			// for evaluating the fallback later (run.ts logs them as summary_eval): what a cut reply gave, and what the activity held
+			digestState: reply ? "current" : partial ? "partial" : "stale",
+			...(salvaged ? { salvage: salvageLog(salvaged, partialText) } : partialText ? { salvage: { partialChars: partialText.length, usable: false, cutTail: tail(partialText) } } : {}),
+			...(activity ? { activity: { ...activityStats(activity), ms: activityMs, prevTokens: tok4(before.activity ?? "") } } : {}),
+			...(reply && before.activity ? { activityFolded: { tokens: tok4(before.activity) } } : {}),
+		} as unknown as Record<string, unknown>,
 	};
 }

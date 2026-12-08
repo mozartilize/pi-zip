@@ -99,8 +99,9 @@ export async function fitModelSwitch(e: Any, ctx: Any, host: SwitchHost): Promis
 			const call = (model: Any) => Object.create(ctx, { model: { value: model }, signal: { value: e.signal } });
 			let w = await host.roomWait(p, call(sumModel));
 			// The larger model failed (auth, quota): the new one still writes it. Format v3 reads the newest part of the prefix that fits the
-			// new window (fitWindow); format v2 sends the whole prefix, so it retries only when the prefix fits.
-			if (w && !w.cut.llmOk && w.cut.reason !== "request-budget-overflow" && sumModel !== ctx.model && (!summaryV2() || p.scale.c * p.prefixTokens < room)) w = (await host.roomWait(p, call(ctx.model))) ?? w;
+			// new window (fitWindow); format v2 sends the whole prefix, so it retries only when the prefix fits. Not when the call was for the
+			// configured summary model (cut.writer): the retry would make the same call again.
+			if (w && !w.cut.llmOk && !w.cut.writer && w.cut.reason !== "request-budget-overflow" && sumModel !== ctx.model && (!summaryV2() || p.scale.c * p.prefixTokens < room)) w = (await host.roomWait(p, call(ctx.model))) ?? w;
 			const overflowed = w?.cut.reason === "request-budget-overflow" || host.overflowed(head, p.firstKeptEntryId!);
 			if (!w || overflowed) {
 				return e.signal?.aborted

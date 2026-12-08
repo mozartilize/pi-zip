@@ -6,7 +6,7 @@ import { recallRequestsInBranch } from "../src/recall-extended.ts";
 import { buildCut, estimateMergeWork, parseSummary } from "../src/summary-engine.ts";
 import { buildEpochSummaryV2 } from "../src/summary-v2.ts";
 import {
-	applyDigestOps, buildSummaryV3, type Digest, type DigestKey, type DigestOp, itemsOf, parseSummaryV3, parseV3Reply, prepareV3, previousDigest,
+	applyDigestOps, buildSummaryV3, type Digest, type DigestKey, type DigestOp, itemsOf, parseSummaryV3, parseV3Reply, prepareV3, previousDigest, salvageV3Reply,
 	renderSummaryV3, renderV3, SUMMARY_V3_MARK, v3Prompt, type V3Row,
 } from "../src/summary-v3.ts";
 
@@ -321,4 +321,123 @@ test("buildCut v3: one call reads labelled requests; the reply's digest, go-ahea
 	expect((tight.summaryDiagnostics as any).overRoom).toEqual({ requiredTokens: tight.summaryTokens, availableTokens: 0 });
 	// the room steps all ran: the older request was digested, only the newest stays (its text is shorter than an excerpt)
 	expect(shape(parseSummaryV3(tight.text)!.rows)).toEqual(["R1 digested", "R2"]);
+});
+
+test("a reply cut short keeps its complete operations only: the cut line and the last operation of the cut section go, an unbacked merge-drop goes", () => {
+	// cut inside TESTS: OPEN and DECISIONS are finished; the line "ADD i8: 10 pa" was being written when the reply stopped
+	const s = salvageV3Reply([
+		"---OPEN---", "DROP i3: done in commit abc1234", "ADD i7: wire the cache", "---DECISIONS---",
+		"DROP i1: merged into i2", "DROP i4: merged into i9", "DROP i6: superseded by i10", "EDIT i2: Ports 8080 and 8081 are fixed by the proxy.", "---TESTS---", "ADD i8: 10 pa",
+	].join("\n"))!;
+	expect(s.reply.ops).toEqual([
+		{ op: "drop", id: 3, reason: "done in commit abc1234" }, { op: "add", section: "open", text: "wire the cache", id: 7 },
+		{ op: "drop", id: 1, reason: "merged into i2" }, { op: "edit", id: 2, text: "Ports 8080 and 8081 are fixed by the proxy." },
+	]);
+	expect(s.stale).toEqual(["architecture", "discarded", "tests"]);
+	expect([s.kept, s.dropped]).toEqual([4, 2]); // "merged into i9" and "superseded by i10" name items the kept part never wrote
+	expect([s.stoppedIn, s.parsed, s.lastCut, s.intentIgnored]).toEqual(["TESTS", 6, undefined, false]);
+	expect(s.unbacked).toEqual([{ op: "drop", id: 4, reason: "merged into i9" }, { op: "drop", id: 6, reason: "superseded by i10" }]);
+	// cut after a complete operation in DECISIONS: that operation is set aside (its continuation may be in the cut part)
+	const mid = salvageV3Reply("---OPEN---\nADD i7: wire the cache\n---DECISIONS---\nADD i8: keep LRU\nEDIT i2: Ports are fix")!;
+	expect([mid.parsed, mid.kept, mid.stoppedIn]).toEqual([2, 1, "DECISIONS"]);
+	expect(mid.lastCut).toEqual({ op: "add", section: "decisions", text: "keep LRU", id: 8 });
+	// cut inside OPEN after a complete line: that section's last operation may be missing its continuation, so it goes; nothing is left
+	expect(salvageV3Reply("---OPEN---\nADD i7: wire\n  the cache\n")).toBeNull();
+	expect(salvageV3Reply("The digest is")).toBeNull();
+	// every digest section finished, cut inside INTENT: a cut intent list would replace the previous quotes, so it is ignored
+	const late = salvageV3Reply(["---OPEN---", "(none)", "---DECISIONS---", "ADD i5: keep LRU", "---TESTS---", "(none)", "---DISCARDED---", "(none)", "---ARCHITECTURE---", "(none)",
+		"---INTENT---", '- "keep the port" → i5', ""].join("\n"))!;
+	expect(late.stale).toEqual([]);
+	expect(late.reply.intent).toBeUndefined();
+	expect(late.intentIgnored).toBe(true);
+	// every digest section finished: a merge-DROP is kept even though the item it names was not rewritten (no digest op can be cut)
+	const done = salvageV3Reply(["---OPEN---", "DROP i3: merged into i2", "---DECISIONS---", "(none)", "---TESTS---", "(none)", "---DISCARDED---", "(none)", "---ARCHITECTURE---", "(none)",
+		"---INTENT---", '- "keep'].join("\n"))!;
+	expect([done.stale, done.reply.ops, done.unbacked]).toEqual([[], [{ op: "drop", id: 3, reason: "merged into i2" }], []]);
+	expect(late.reply.ops).toEqual([{ op: "add", section: "decisions", text: "keep LRU", id: 5 }]);
+});
+
+test("the reply order puts open work and decisions first; a previous activity is shown to the call", () => {
+	const prompt = v3Prompt("[user]: go", previousDigest(null).digest, [], undefined, "[Files modified] src/a.ts");
+	const at = (m: string) => prompt.indexOf(`---${m}---\n(operations on:`);
+	expect([at("OPEN"), at("DECISIONS"), at("TESTS"), at("DISCARDED"), at("ARCHITECTURE"), prompt.indexOf("---INTENT---")].every((x, i, a) => x > 0 && (i === 0 || x > a[i - 1]))).toBe(true);
+	expect(prompt).toContain("<previous-activity>\n[Files modified] src/a.ts\n</previous-activity>");
+	expect(v3Prompt("[user]: go", previousDigest(null).digest, [])).not.toContain("previous-activity");
+});
+
+test("buildCut v3: a reply cut at the cap updates the sections it finished; the activity stands in for the rest until a full update folds it in", async () => {
+	const prev = buildSummaryV3({ prefix: buildBlocks([message("u0", "user", "Start")]), branch: branchOf([message("u0", "user", "Start")]), digestAt: "12-04 10:00 UTC",
+		ops: adds({ architecture: "src/auth.ts holds login.", decisions: "Tokens live 1h.", open: "fix refresh" }) }).text;
+	const summary = { sourceEntry: { id: "comp", type: "compaction" }, messages: [{ role: "compactionSummary", summary: prev, tokensBefore: 0, timestamp: 0 }] };
+	const entries = [
+		message("u1", "user", "Fix the refresh bug"),
+		...execution("e1", "edit", { path: "/repo/src/auth.ts", oldText: "a", newText: "b" }, "ok"),
+		...execution("c1", "bash", { command: 'git commit -m "fix(auth): refresh token"' }, "[main abc1234] fix(auth): refresh token"),
+		message("u2", "user", "kept"),
+	];
+	const blocks = buildBlocks([summary, ...entries]);
+	const branch = branchOf([message("u0", "user", "Start"), ...entries]);
+	let next: any = { stopReason: "length", content: [{ type: "text", text: ["---OPEN---", "DROP i3: refresh fixed in abc1234", "---DECISIONS---", "ADD i4: Refresh rotates the token.", "---TESTS---", "ADD i5: 3 pa"].join("\n") }], usage: { output: 16000, reasoning: 15000, cost: { total: 0.2 } } };
+	const prompts: string[] = [];
+	const ctx: any = {
+		cwd: "/repo",
+		model: { provider: "p", id: "m", cost: { input: 0, output: 0 } },
+		sessionManager: { getBranch: () => branch },
+		modelRegistry: { complete: async (_m: any, c: any) => { prompts.push(c.messages[0].content[0].text); return next; } },
+	};
+	const p: any = { blocks, calls: toolCallIndex(blocks), cutIdx: blocks.length - 1, prefixTokens: 2000, summaryTokensPlanned: 4000, summaryRoomTokens: 20000, summaryFormat: "v3", sumTrigger: "cold" };
+	const cut = await buildCut(p, ctx);
+	expect(cut).toMatchObject({ llmOk: false, llmError: "narrative hit the token cap", salvaged: { ops: 2, stale: ["architecture", "discarded", "tests"] }, stopped: { reason: "cap", model: "p/m", cap: 16000, reasoningTokens: 15000 } });
+	expect(cut.writer).toBeUndefined();
+	const s = parseSummaryV3(cut.text)!;
+	expect(texts(s.digest)).toEqual({ architecture: ["#1 src/auth.ts holds login."], decisions: ["#2 Tokens live 1h.", "#4 Refresh rotates the token."], discarded: [], tests: [], open: [] });
+	expect(s.digestPartial).toBe(true);
+	expect(s.digestStale).toBe("narrative hit the token cap; sections not updated: architecture, discarded, tests");
+	expect(cut.text).toMatch(/^Digest: as of .+; possibly stale: narrative hit the token cap; sections not updated: architecture, discarded, tests$/m);
+	expect(s.activity).toContain("[Files modified] src/auth.ts");
+	expect(s.activity).toContain("- abc1234: fix(auth): refresh token");
+	// a user turn is its request number: u0 is R1, u1 R2; the words stay under Requests only
+	expect(s.activity).toContain("[user]\nR2\n");
+	expect(s.activity).not.toContain("Fix the refresh bug");
+	expect(cut.text.split("Fix the refresh bug").length - 1).toBe(1);
+	// what the ledger records to evaluate the fallback: the cut reply's kept and set-aside parts, and the activity
+	const d: any = cut.summaryDiagnostics;
+	expect(d.digestState).toBe("partial");
+	// "ADD i5: 3 pa" is the line it stopped in: not parsed, but kept in the tail
+	expect(d.salvage).toMatchObject({ usable: true, stoppedIn: "TESTS", parsed: 2, kept: 2, stale: ["architecture", "discarded", "tests"], partialChars: 120 });
+	expect(d.salvage.cutTail.endsWith("---TESTS---\nADD i5: 3 pa")).toBe(true);
+	expect([d.salvage.lastCut, d.salvage.unbacked, d.salvage.intentIgnored]).toEqual([undefined, undefined, undefined]);
+	expect(d.activity).toMatchObject({ modified: 1, commits: 1, requestRefs: 1, prevTokens: 0, tokens: Math.ceil(s.activity!.length / 4) });
+	expect(typeof d.activity.ms).toBe("number");
+	expect(d.activityFolded).toBeUndefined();
+	// render and parse are inverse for the partial digest line and the activity
+	expect(parseSummaryV3(renderV3(s))).toEqual(s);
+
+	// the next summary's call reads that activity and updates the whole digest: the activity is folded in and not carried
+	const later = [message("u3", "user", "Now add a test"), message("u4", "user", "kept too")];
+	const blocks2 = buildBlocks([{ sourceEntry: { id: "comp2", type: "compaction" }, messages: [{ role: "compactionSummary", summary: cut.text, tokensBefore: 0, timestamp: 0 }] }, ...later]);
+	branch.push(...branchOf(later));
+	const p2: any = { ...p, blocks: blocks2, calls: toolCallIndex(blocks2), cutIdx: blocks2.length - 1 };
+	next = { stopReason: "stop", content: [{ type: "text", text: ["---OPEN---", "ADD i6: add a refresh test", "---DECISIONS---", "(none)", "---TESTS---", "(none)", "---DISCARDED---", "(none)", "---ARCHITECTURE---", "(none)"].join("\n") }], usage: { cost: { total: 0 } } };
+	const ok = await buildCut(p2, ctx);
+	expect(prompts[1]).toContain("<previous-activity>\n[Files modified] src/auth.ts");
+	expect(ok.llmOk).toBe(true);
+	expect(parseSummaryV3(ok.text)!.activity).toBeUndefined();
+	expect((ok.summaryDiagnostics as any).digestState).toBe("current");
+	expect((ok.summaryDiagnostics as any).activityFolded.tokens).toBe(Math.ceil(s.activity!.length / 4));
+	expect((ok.summaryDiagnostics as any).activity).toBeUndefined();
+	expect(parseSummaryV3(ok.text)!.digestStale).toBeUndefined();
+
+	// a call that fails outright carries the whole digest and merges the activities: the earlier one first, then this slice's
+	next = { stopReason: "error", errorMessage: "429 rate limited", content: [] };
+	const failed = await buildCut(p2, { ...ctx, model: ctx.model });
+	const fs = parseSummaryV3(failed.text)!;
+	expect(failed.salvaged).toBeUndefined();
+	expect(fs.digestPartial).toBeUndefined();
+	expect(fs.digestStale).toBe("429 rate limited");
+	expect(fs.activity).toContain("[Files modified] src/auth.ts");
+	expect(fs.activity!.indexOf("[user]\nR2\n")).toBeLessThan(fs.activity!.indexOf("[user]\nR4"));
+	expect(fs.activity!.endsWith("[user]\nR4")).toBe(true); // this slice is only u3, the newest request
+	expect((failed.summaryDiagnostics as any)).toMatchObject({ digestState: "stale", activity: { prevTokens: Math.ceil(s.activity!.length / 4), requestRefs: 2 } }); // R2 carried, R4 new
+	expect((failed.summaryDiagnostics as any).salvage).toBeUndefined();
 });

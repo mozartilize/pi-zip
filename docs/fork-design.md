@@ -26,10 +26,11 @@ When you switch to a smaller window, pi-zip resolves the pressure with minimal i
    The next request carries the folded view.
 2. **Ready summary:** If a summary written at the threshold is ready and, with the kept turns, fits the window, pi-zip compacts only that prefix.
    A fallback from a failed narrative is ready only for the model whose call failed, so after a switch it is skipped.
+   A fallback whose call was for `PI_ZIP_SUMMARY_MODEL` is ready for every model: another session model would make the same call.
 3. **Running summary:** If a summary call is currently running, pi-zip waits for it to finish.
 4. **Immediate summary:** Otherwise, pi-zip summarizes the required cut immediately.
    The previous model reads the narrative when it has a larger window.
-   If that call fails and the prefix fits, the new model reads the narrative.
+   If that call fails and the prefix fits, the new model reads the narrative, unless the call was for `PI_ZIP_SUMMARY_MODEL`.
 5. **Rescue fold:** If the two protected turns exceed the window, the cut can extend to the current user message.
    Kept outputs fold largest-first.
    All folded originals remain recallable.

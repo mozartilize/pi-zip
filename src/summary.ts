@@ -561,7 +561,26 @@ export interface Narrative {
 	costUsd: number;
 	usage?: Any;
 	error?: string;
+	/** The configured summary model (PI_ZIP_SUMMARY_MODEL) the call was for, `provider/id`: then its outcome does not depend on the
+	 *  session's model, and another session model would make the same call. Absent: the call ran on the session's model. */
+	writer?: string;
+	/** A reply that stopped early (the output cap or the time limit): its visible text so far, which may end mid-line. */
+	partial?: string;
+	/** Why and where a reply stopped early: the user is told (run.ts). */
+	stopped?: NarrativeStop;
 }
+export interface NarrativeStop {
+	reason: "cap" | "timeout";
+	model: string; // provider/id
+	level?: string;
+	cap: number; // the output cap the call had (tokens)
+	outputTokens?: number;
+	reasoningTokens?: number;
+}
+
+/** How long one summary call may take before it is abandoned (PI_ZIP_NARRATIVE_TIMEOUT_MS, read per call). */
+export const narrativeTimeoutMs = () => envInt("NARRATIVE_TIMEOUT_MS", 240_000);
+export const TIMEOUT_ERR = "narrative timed out";
 
 /** A reasoning model whose provider refuses a request without reasoning (pi-ai sends effort "none" when none is asked for; gateway
  *  gpt-6.1-sol answers "'none' is not supported ... Supported values are: 'low', ..."). Pi's own compaction passes the session's
@@ -572,28 +591,36 @@ const lowEffort = new Set<string>(); // provider/model keys that need an explici
 /** Whether this process has learned that a provider requires explicit reasoning effort. */
 export const needsLowEffort = (model: Any): boolean => lowEffort.has(`${model?.provider ?? ""}/${model?.id ?? ""}`);
 
-/** PI_ZIP_SUMMARY_MODEL ("provider/id[:level]", as Pi's --model): the model summary calls run on instead of the session's, so a
- *  quota-billed session model does not pay for them. Null when unset, unavailable, or too small for this prompt: the session model. */
-async function summaryModel(ctx: Any, prompt: string): Promise<{ model: Any; level?: string } | null> {
-	const raw = process.env.PI_ZIP_SUMMARY_MODEL;
-	if (!raw || typeof ctx?.modelRegistry?.getAvailable !== "function") return null;
-	const available: Any[] = await ctx.modelRegistry.getAvailable();
-	const req = modelRef(raw, available);
-	const model = req && available.find((m) => `${m.provider}/${m.id}` === req.ref);
-	if (!model || tok4(prompt + NARRATIVE_SYSTEM) + NARRATIVE_CALL_MAX > Number(model.contextWindow || Infinity)) return null;
-	const level = req.level ? reasoningFor(model, req.level, ctx.modelRegistry) : undefined;
-	return { model, ...(level && level !== "off" ? { level } : {}) };
+/** The model summary calls run on. `ref` set: PI_ZIP_SUMMARY_MODEL ("provider/id[:level]", as Pi's --model) is configured, and
+ *  summary calls never run on the session's model, so an expensive or quota-billed session model never pays for them: when the
+ *  configured model is not available (no credentials, a typo) `model` is null and `error` says why. Unset: the session's model. */
+export interface SummaryWriter { model: Any; level?: string; ref?: string; error?: string }
+
+export async function summaryWriter(ctx: Any): Promise<SummaryWriter> {
+	const raw = process.env.PI_ZIP_SUMMARY_MODEL?.trim();
+	if (!raw) return { model: ctx?.model ?? null };
+	try {
+		const available: Any[] = typeof ctx?.modelRegistry?.getAvailable === "function" ? await ctx.modelRegistry.getAvailable() : [];
+		const req = modelRef(raw, available);
+		const model = req && available.find((m) => `${m.provider}/${m.id}` === req.ref);
+		if (!model) return { model: null, ref: req?.ref ?? raw, error: `summary model ${raw} is not available` };
+		const level = req.level ? reasoningFor(model, req.level, ctx.modelRegistry) : undefined;
+		return { model, ref: req.ref, ...(level && level !== "off" ? { level } : {}) };
+	} catch (err) {
+		return { model: null, ref: raw, error: `summary model ${raw}: ${err instanceof Error ? err.message : String(err)}` };
+	}
 }
 
-/** Shared uncached provider call: bounded output, charged retries, cancellation and effort-refusal recovery. A PI_ZIP_SUMMARY_MODEL
- *  call that fails falls back to the session model. */
-export async function complete(ctx: Any, prompt: string, ownSignal?: AbortSignal, outputCap = NARRATIVE_CALL_MAX): Promise<Narrative> {
-	const pick = await summaryModel(ctx, prompt).catch(() => null);
-	if (!pick) return completeOn(ctx, ctx.model, undefined, prompt, ownSignal, outputCap);
-	const r = await completeOn(ctx, pick.model, pick.level, prompt, ownSignal, outputCap);
-	if (r.ok || (ownSignal ?? ctx.signal)?.aborted || r.error === "narrative aborted") return r;
-	const again = await completeOn(ctx, ctx.model, undefined, prompt, ownSignal, outputCap);
-	return { ...again, ms: r.ms + again.ms, costUsd: r.costUsd + again.costUsd, usage: addUsage(r.usage, again.usage) };
+/** Shared uncached provider call on the summary writer (summaryWriter, or `writer` when the caller resolved it): bounded output,
+ *  charged retries, cancellation and effort-refusal recovery. A configured summary model that fails is not replaced by the session's
+ *  model: the caller writes its deterministic fallback, from the reply's complete part when it stopped early (`partial`). */
+export async function complete(ctx: Any, prompt: string, ownSignal?: AbortSignal, outputCap = NARRATIVE_CALL_MAX, writer?: SummaryWriter): Promise<Narrative> {
+	const w = writer ?? (await summaryWriter(ctx));
+	const tag = w.ref ? { writer: w.ref } : {};
+	if (!w.model) return { text: null, ok: false, ms: 0, costUsd: 0, error: w.error ?? "no current model", ...tag };
+	if (w.ref && tok4(prompt + NARRATIVE_SYSTEM) + Math.min(outputCap, NARRATIVE_CALL_MAX) > Number(w.model.contextWindow || Infinity))
+		return { text: null, ok: false, ms: 0, costUsd: 0, error: `the prompt does not fit summary model ${w.ref}'s window`, ...tag };
+	return { ...(await completeOn(ctx, w.model, w.level, prompt, ownSignal, outputCap)), ...tag };
 }
 
 async function completeOn(ctx: Any, model: Any, level: string | undefined, prompt: string, ownSignal: AbortSignal | undefined, outputCap: number): Promise<Narrative> {
@@ -601,14 +628,24 @@ async function completeOn(ctx: Any, model: Any, level: string | undefined, promp
 	if (!model) return { text: null, ok: false, ms: 0, costUsd: 0, error: "no current model" };
 	const cap = Math.min(outputCap, Number(model.maxTokens) > 0 ? Number(model.maxTokens) : outputCap);
 	let lastErr = "", costUsd = 0;
-	let usage: Any;
+	let usage: Any, partial: string | undefined, stopped: NarrativeStop | undefined;
+	const key = `${model.provider ?? ""}/${model.id ?? ""}`;
+	/** The visible text of a reply that stopped early, and the stop: kept so the caller can use the reply's complete part. */
+	const stop = (res: Any, reason: NarrativeStop["reason"]) => {
+		const text = textOf(res?.content ?? []);
+		if (text.trim()) partial = text;
+		const out = Number(res?.usage?.output), reasoning = Number(res?.usage?.reasoning);
+		stopped = { reason, model: key, ...(level ? { level } : {}), cap, ...(out > 0 ? { outputTokens: out } : {}), ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}) };
+	};
+	const early = () => ({ ...(partial ? { partial } : {}), ...(stopped ? { stopped } : {}) });
 	try {
-		const signals: AbortSignal[] = [AbortSignal.timeout(240_000)];
+		const timeout = AbortSignal.timeout(narrativeTimeoutMs());
+		const signals: AbortSignal[] = [timeout];
 		// a background summary has its own signal (nothing is running, so the run's signal would be stale); a summary the user waits for follows the run's (Esc)
 		const outer = ownSignal ?? ctx.signal;
 		if (outer) signals.push(outer);
 		const signal = AbortSignal.any(signals);
-		const key = `${model.provider ?? ""}/${model.id ?? ""}`;
+		const timedOut = () => timeout.aborted && !outer?.aborted;
 		for (let attempt = 0; attempt < 2; attempt++) {
 			const low = lowEffort.has(key);
 			try {
@@ -620,15 +657,28 @@ async function completeOn(ctx: Any, model: Any, level: string | undefined, promp
 					: await ctx.modelRegistry.complete(model, context, { ...options, ...(low ? { reasoningEffort: "low" } : {}) });
 				costUsd += Number(res.usage?.cost?.total) || 0;
 				if (res.usage) usage = addUsage(usage, res.usage);
-				if (res.stopReason === "aborted" || signal.aborted) return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: "narrative aborted" };
+				if (res.stopReason === "aborted" || signal.aborted) {
+					if (!timedOut()) return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: "narrative aborted" };
+					stop(res, "timeout");
+					return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: TIMEOUT_ERR, ...early() };
+				}
 				if (res.stopReason === "error") throw new Error(res.errorMessage || "provider error");
-				if (res.stopReason === "length") throw new Error(CAP_ERR);
+				if (res.stopReason === "length") {
+					stop(res, "cap");
+					throw new Error(CAP_ERR);
+				}
 				if ((res.content ?? []).some((c: Any) => c.type === "toolCall")) throw new Error("summariser attempted a tool call");
 				const text = textOf(res.content).trim();
 				if (!text) throw new Error("empty narrative");
 				return { text, ok: true, ms: Date.now() - t0, costUsd, usage };
 			} catch (err) {
 				lastErr = err instanceof Error ? err.message : String(err);
+				if (timedOut()) {
+					// a transport that throws at the time limit instead of returning an aborted reply: nothing of it is kept
+					lastErr = TIMEOUT_ERR;
+					stopped ??= { reason: "timeout", model: key, ...(level ? { level } : {}), cap };
+					break;
+				}
 				if (!low && model.reasoning && EFFORT_REFUSED_RE.test(lastErr) && !signal.aborted) {
 					lowEffort.add(key); // the request itself was refused: ask again with the lowest common effort, without using up the retry
 					attempt--;
@@ -640,7 +690,7 @@ async function completeOn(ctx: Any, model: Any, level: string | undefined, promp
 	} catch (err) {
 		lastErr = err instanceof Error ? err.message : String(err);
 	}
-	return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: lastErr };
+	return { text: null, ok: false, ms: Date.now() - t0, costUsd, usage, error: lastErr, ...early() };
 }
 
 export function addUsage(a: Any, b: Any): Any {

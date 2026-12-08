@@ -13,8 +13,8 @@ import { applyPlanToMessages, buildBlocks, countUserTurns, G0, keepRecentTokensF
 import { handleFor, PH_MARK, RECALL_TOOL } from "./placeholder.ts";
 import { branchOutputs, recalledHandlesFromBranch, resolveHandlesInBranch } from "./recall.ts";
 import { cleanupRecall, commandNamesRecall, fileRecallFor, materialize, parseRecallPath, recallRoot, recallRootShown, rewriteCommand, sidDir, type FileRecall } from "./recallfile.ts";
-import { buildCut } from "./summary.ts";
-import { type Any, attempt, COMMIT_CUSTOM, envInt, PRODUCT, textOf, tok4, tokensOf } from "./util.ts";
+import { buildCut, narrativeTimeoutMs } from "./summary.ts";
+import { type Any, attempt, clip, COMMIT_CUSTOM, envInt, PRODUCT, textOf, tok4, tokensOf } from "./util.ts";
 import { pendingSummary, replayGrowth } from "./state.ts";
 import { fmtLife, type CardData, type ChartBin, type StateWord } from "./ui.ts";
 
@@ -962,7 +962,7 @@ export class Zip implements ZipControl {
 			st.pressureEdits++;
 			st.pressureRewriteTokens += before;
 		}
-		this.ledger({ type: "summary", via: "native", ...(door === "idle" ? { door } : {}), handlerMs, trigger, source: cold ? "settle" : "valve", count: cut.count, tokensBefore: before, prefixTokens: Math.round(p.scale.c * cut.prefixTokens), summaryTokens: Math.round(p.scale.c * cut.summaryTokens), ms: cut.ms, compactMs: ms, askMs, waitedMs: 0, llmOk: cut.llmOk, llmError: cut.llmError, costUsd: cut.costUsd, ...this.usageOf(cut) });
+		this.ledger({ type: "summary", via: "native", ...(door === "idle" ? { door } : {}), handlerMs, trigger, source: cold ? "settle" : "valve", count: cut.count, tokensBefore: before, prefixTokens: Math.round(p.scale.c * cut.prefixTokens), summaryTokens: Math.round(p.scale.c * cut.summaryTokens), ms: cut.ms, compactMs: ms, askMs, waitedMs: 0, llmOk: cut.llmOk, llmError: cut.llmError, costUsd: cut.costUsd, ...this.usageOf(cut), ...this.digestOf(cut) });
 	}
 
 	protected cancelDoor() {
@@ -1237,7 +1237,33 @@ export class Zip implements ZipControl {
 
 	protected usageOf(cut: Cut) {
 		const u = cut.usage;
-		return u ? { summaryUsage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite } } : {};
+		return u ? { summaryUsage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, ...(u.reasoning ? { reasoning: u.reasoning } : {}) } } : {};
+	}
+
+	/** A v3 summary's state when it is applied: whether its digest is current, partly or wholly stale, and the activity it carries
+	 *  instead (tokens). Absent for other formats. */
+	protected digestOf(cut: Cut) {
+		const d: Any = cut.summaryDiagnostics;
+		if (!d?.digestState) return {};
+		return { digest: d.digestState, ...(d.activity && !d.activityOmitted ? { activityTokens: d.activity.tokens } : {}) };
+	}
+
+	/** One record per summary produced (applied later or not), to evaluate the summary model and the fallback afterwards: which model
+	 *  wrote it, how and why its reply stopped, what of a cut reply was kept or set aside, and what the extracted activity held. */
+	private summaryEval(c: Cut, key: string, model: string, scale: number, rejected: boolean) {
+		const d: Any = c.summaryDiagnostics ?? {};
+		this.ledger({
+			type: "summary_eval", key, model, ...(c.writer ? { writer: c.writer } : {}), format: d.formatVersion ?? "v2",
+			llmOk: c.llmOk, ...(c.llmOk ? {} : { llmError: c.llmError }), ms: c.ms, costUsd: c.costUsd, ...this.usageOf(c),
+			// calibrated like the summary record's; the estimates are kept for comparing the two
+			prefixTokens: Math.round(scale * c.prefixTokens), summaryTokens: Math.round(scale * c.summaryTokens), estPrefixTokens: c.prefixTokens, estSummaryTokens: c.summaryTokens,
+			...(d.inputOmitted ? { inputOmitted: d.inputOmitted } : {}),
+			...(c.stopped ? { stopped: c.stopped } : {}), ...(d.digestState ? { digest: d.digestState } : {}),
+			...(d.salvage ? { salvage: d.salvage } : {}),
+			...(d.activity ? { activity: { ...d.activity, ...(d.activityOmitted ? { omittedForRoom: true } : {}) } } : {}),
+			...(d.activityFolded ? { activityFolded: d.activityFolded } : {}),
+			...(rejected ? { rejected } : {}),
+		});
 	}
 
 	/** Settle writes pending artifact records and prepares another return in every mode. A repaired length stop has one chance to
@@ -1320,10 +1346,35 @@ export class Zip implements ZipControl {
 	private completed(c: Cut, model: string, head: string, key: string, estimated = 0, prefixReal = c.prefixTokens) {
 		const learned = record(model, { explicit: false, total: 0, call: { ms: c.ms, tokens: Math.max(1, prefixReal) } });
 		if (this.entKey === model) this.ent = learned;
-		const usd = c.llmOk || c.costUsd > 0 ? c.costUsd : estimated;
+		// a provider that reported usage reported the charge, even 0 (a free or subscription model): only a call with no reply is estimated
+		const reported = c.llmOk || c.costUsd > 0 || !!c.usage;
+		const usd = reported ? c.costUsd : estimated;
 		this.stats.summaryUsd += usd;
-		this.record({ head, key, cut: c, usd, model, ...(c.llmOk || c.costUsd > 0 ? {} : { estimated: true }) });
+		this.record({ head, key, cut: c, usd, model, ...(reported ? {} : { estimated: true }) });
 		this.ledger({ type: "summary_merge_cost", key, predicted_merge_cost: c.predictedMergeCostUsd ?? 0, actual_merge_cost: c.actualMergeCostUsd ?? 0, unit: "USD" });
+	}
+
+	/** Failures of the configured summary model already told the user, by reason: each is told once per process. */
+	private toldWriterErrors = new Set<string>();
+	/** Tell the user when a summary's call stopped early (the output cap, the time limit), or when the configured summary model failed:
+	 *  the summary then rests on a partly or wholly stale digest and the extracted activity, and the session model does not step in. */
+	private summaryNotice(c: Cut, ctx: Any) {
+		const s = c.stopped;
+		if (s) {
+			const on = `${s.model}${s.level ? `:${s.level}` : ""}`;
+			const why = s.reason === "cap"
+				? `stopped at its ${s.cap}-token output cap${s.reasoningTokens ? ` (${s.reasoningTokens} of the ${s.outputTokens ?? s.cap} output tokens were reasoning)` : ""}`
+				: `stopped at the ${Math.round(narrativeTimeoutMs() / 1000)} s time limit`;
+			const kept = c.llmOk ? "it had finished every digest section, so the summary is complete"
+				: c.salvaged ? `${c.salvaged.ops} digest operation${c.salvaged.ops === 1 ? "" : "s"} kept; not updated: ${c.salvaged.stale.join(", ")}, covered by extracted activity`
+				: "nothing of the reply was usable; the previous digest is carried with extracted activity";
+			this.ledger({ type: "narrative_stopped", ...s, llmOk: c.llmOk, ...(c.salvaged ? { salvaged: c.salvaged } : {}) });
+			this.notify(ctx, `${PRODUCT}: the summary call on ${on} ${why}; ${kept}.`);
+			return;
+		}
+		if (!c.writer || c.llmOk || !c.llmError || this.toldWriterErrors.has(c.llmError)) return;
+		this.toldWriterErrors.add(c.llmError);
+		this.notify(ctx, `${PRODUCT}: summary model ${c.writer} failed (${clip(c.llmError, 160)}); the summary carries the previous digest with extracted activity, and the session model is not used instead.`);
 	}
 
 	/** Write the summary for `p` in the background (its own abort signal: nothing is running, so the run's would be stale). Nothing
@@ -1348,9 +1399,12 @@ export class Zip implements ZipControl {
 		bg.promise = this.buildSummary(p, ctx, controller.signal)
 			.then((c) => {
 				if (bg.aborted || !c) return null;
-				if (this.rejectSummary(c, head, key, estUsd, room)) return null;
+				const rejected = this.rejectSummary(c, head, key, estUsd, room);
+				this.summaryEval(c, key, model, p.scale.c, rejected);
+				if (rejected) return null;
 				this.completed(c, model, head, key, estUsd, p.scale.c * c.prefixTokens);
 				this.ledger({ type: "away_summary", key, ms: c.ms, llmOk: c.llmOk, ...(c.llmOk ? {} : { llmError: c.llmError }), costUsd: c.costUsd, ...this.usageOf(c) });
+				this.summaryNotice(c, this.liveCtx ?? ctx);
 				if (!this.inRun) this.armDoor(this.liveCtx ?? ctx, true); // finished while Pi is idle: the door asks now (a run's settle asks otherwise)
 				return c;
 			})
@@ -1553,7 +1607,7 @@ export class Zip implements ZipControl {
 			entryTokensBefore: before, entryTokensAfter: after, ctxBefore: Math.round(ctxTokens), ctxAfter: Math.round(ctxAfter), O: Math.round(sc.O), c: Math.round(sc.c * 1000) / 1000, usageTotal: o.usageTotal,
 			coldReason: this.coldReason, prepared: plan.source === "settle", ...(stale ? { staleTargets: stale } : {}),
 		});
-		if (cut) this.ledger({ type: "summary", trigger: cut.trigger, source: plan.source, tokensBefore: ctxTokens, count: cut.count, prefixTokens: Math.round(c * cut.prefixTokens), summaryTokens: Math.round(c * cut.summaryTokens), ms: cut.ms, waitedMs: Math.round(waitMs), llmOk: cut.llmOk, llmError: cut.llmError, costUsd: cut.costUsd, ...this.usageOf(cut) });
+		if (cut) this.ledger({ type: "summary", trigger: cut.trigger, source: plan.source, tokensBefore: ctxTokens, count: cut.count, prefixTokens: Math.round(c * cut.prefixTokens), summaryTokens: Math.round(c * cut.summaryTokens), ms: cut.ms, waitedMs: Math.round(waitMs), llmOk: cut.llmOk, llmError: cut.llmError, costUsd: cut.costUsd, ...this.usageOf(cut), ...this.digestOf(cut) });
 		// Native summaries were announced with their request; boundary summaries join the folds in one notice.
 		if (!plan.noticed) this.noticeFor(ctx, plan, live, cut, ctxTokens, ctxAfter);
 		plan.noticed = true;

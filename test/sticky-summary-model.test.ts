@@ -25,7 +25,7 @@ test("summary override selects the configured model and medium reasoning, withou
 	expect(result).toMatchObject({ ok: true, text: "summary output", costUsd: 0.03 });
 });
 
-test("failed override falls back to the session and retains both calls' usage", async () => {
+test("a failed override is never replaced by the session model; its charge and writer are kept", async () => {
 	process.env.PI_ZIP_SUMMARY_MODEL = "github-copilot/gpt-6-luna:medium";
 	const calls: string[] = [];
 	const result = await complete({ model: session, modelRegistry: {
@@ -33,19 +33,22 @@ test("failed override falls back to the session and retains both calls' usage", 
 		streamSimple: (m: Any) => { calls.push(m.id); return { result: async () => ({ stopReason: "error", errorMessage: "content policy refusal", usage: { input: 11, cost: { total: 0.02 } } }) }; },
 		complete: async (m: Any) => { calls.push(m.id); return reply("fallback output"); },
 	} }, "prompt");
-	expect(calls).toEqual(["gpt-6-luna", "session"]);
-	expect(result).toMatchObject({ ok: true, text: "fallback output", costUsd: 0.05, usage: { input: 18, cost: { total: 0.05 } } });
+	expect(calls).toEqual(["gpt-6-luna"]);
+	expect(result).toMatchObject({ ok: false, text: null, error: "content policy refusal", writer: "github-copilot/gpt-6-luna", costUsd: 0.02, usage: { input: 11 } });
 });
 
-test("unavailable or undersized override uses the session directly; cancellation never falls back", async () => {
+test("an unavailable or undersized override makes no call at all; cancellation never falls back", async () => {
 	process.env.PI_ZIP_SUMMARY_MODEL = "github-copilot/gpt-6-luna:medium";
-	for (const available of [[], [{ ...summary, contextWindow: 1 }]]) {
+	for (const [available, why] of [[[], /not available/], [[{ ...summary, contextWindow: 1 }], /does not fit/]] as const) {
 		const calls: string[] = [];
-		await complete({ model: session, modelRegistry: {
+		const r = await complete({ model: session, modelRegistry: {
 			getAvailable: () => available,
+			streamSimple: (m: Any) => { calls.push(m.id); return { result: async () => reply("override output") }; },
 			complete: async (m: Any) => { calls.push(m.id); return reply("session output"); },
 		} }, "prompt");
-		expect(calls).toEqual(["session"]);
+		expect(calls).toEqual([]);
+		expect(r).toMatchObject({ ok: false, writer: "github-copilot/gpt-6-luna" });
+		expect(r.error).toMatch(why);
 	}
 	const calls: string[] = [];
 	const result = await complete({ model: session, modelRegistry: {
@@ -55,6 +58,42 @@ test("unavailable or undersized override uses the session directly; cancellation
 	} }, "prompt");
 	expect(calls).toEqual(["gpt-6-luna"]);
 	expect(result).toMatchObject({ ok: false, error: "narrative aborted" });
+	expect(result.partial).toBeUndefined();
+	expect(result.stopped).toBeUndefined();
+});
+
+test("a reply cut at the output cap keeps its visible text and the token counts, without a retry", async () => {
+	process.env.PI_ZIP_SUMMARY_MODEL = "github-copilot/gpt-6-luna:medium";
+	let n = 0;
+	const r = await complete({ model: session, modelRegistry: {
+		getAvailable: () => [summary],
+		streamSimple: () => {
+			n++;
+			return { result: async () => ({ stopReason: "length", content: [{ type: "thinking", thinking: "hidden" }, { type: "text", text: "---OPEN---\nADD i1: half" }], usage: { output: 16000, reasoning: 9900, cost: { total: 0.1 } } }) };
+		},
+	} }, "prompt");
+	expect(n).toBe(1);
+	expect(r).toMatchObject({ ok: false, error: "narrative hit the token cap", partial: "---OPEN---\nADD i1: half", writer: "github-copilot/gpt-6-luna",
+		stopped: { reason: "cap", model: "github-copilot/gpt-6-luna", level: "medium", cap: 16000, outputTokens: 16000, reasoningTokens: 9900 } });
+});
+
+test("a reply stopped by the time limit keeps its visible text; a cancellation by the caller does not", async () => {
+	delete process.env.PI_ZIP_SUMMARY_MODEL;
+	process.env.PI_ZIP_NARRATIVE_TIMEOUT_MS = "20";
+	try {
+		const waiting = (signal: AbortSignal) => new Promise((done) => signal.addEventListener("abort", () => done({ stopReason: "aborted", content: [{ type: "text", text: "---OPEN---\n(none)\n" }] })));
+		const r = await complete({ model: session, modelRegistry: { complete: (_m: Any, _c: Any, o: Any) => waiting(o.signal) } }, "prompt");
+		expect(r).toMatchObject({ ok: false, error: "narrative timed out", partial: "---OPEN---\n(none)\n", stopped: { reason: "timeout", model: "paid/session" } });
+		expect(r.writer).toBeUndefined();
+		process.env.PI_ZIP_NARRATIVE_TIMEOUT_MS = "60000";
+		const own = new AbortController();
+		setTimeout(() => own.abort(), 10);
+		const c = await complete({ model: session, modelRegistry: { complete: (_m: Any, _c: Any, o: Any) => waiting(o.signal) } }, "prompt", own.signal);
+		expect(c).toMatchObject({ ok: false, error: "narrative aborted" });
+		expect(c.partial).toBeUndefined();
+	} finally {
+		delete process.env.PI_ZIP_NARRATIVE_TIMEOUT_MS;
+	}
 });
 
 test("pending and late findings stay byte-identical across runs and rebuilt messages, and leave with their distinct anchors", () => {

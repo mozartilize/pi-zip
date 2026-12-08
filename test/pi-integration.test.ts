@@ -1057,13 +1057,15 @@ for (const order of ORDERS) describe(`real Pi: a summary prepared while the user
 			const p = planContext(view, r.zip.opts(ctx, true, view, 0, true).o)!;
 			r.zip.want("run", ctx, p);
 			expect(r.zip.bg).toBeTruthy();
-			expect(await r.zip.bg.promise).toMatchObject({ llmOk: false, llmError: "narrative aborted", firstKeptEntryId: p.firstKeptEntryId });
+			// the time limit (the expired signal) is told apart from a cancellation: its reply's visible text is kept for the summary
+			const why = outcome === "expired signal" ? "narrative timed out" : "narrative aborted";
+			expect(await r.zip.bg.promise).toMatchObject({ llmOk: false, llmError: why, firstKeptEntryId: p.firstKeptEntryId });
 			expect(calls).toBe(1); // abort is terminal, even if the provider did not abort the signal
 			expect(r.zip.bg).toBeNull();
 			expect(r.zip.ready(r.sm.getBranch())).toHaveLength(1);
 			const arts = r.sm.getEntries().filter((e: Any) => e.customType === "pi-zip/summary") as Any[];
 			expect(arts).toHaveLength(1);
-			expect(arts[0].data).toMatchObject({ key: p.firstKeptEntryId, usd: 0.12, cut: { llmOk: false, llmError: "narrative aborted" } });
+			expect(arts[0].data).toMatchObject({ key: p.firstKeptEntryId, usd: 0.12, cut: { llmOk: false, llmError: why } });
 			expect(arts[0].data.lost).toBeUndefined();
 			expect(r.zip.stats.summaryUsd).toBe(0.12);
 			AbortSignal.timeout = timeout;
@@ -2773,7 +2775,7 @@ describe("no UI (pi -p, json): the requests and the session of three scenarios h
 	// Append-only narrative epochs change summary text and its token counts, not the no-UI scheduling contract. Explicit UTC
 	// labels do too (pre-UTC: 5a371f039325809b7d5d843b53dce731), and so does the fold time in new placeholders ("[folded by pi-zip at
 	// MM-DD HH:MM UTC"; without it: 663118104757653de4ec3ef5172a04bd, checked by disabling the stamp).
-	const NOUI_DIGEST = "81a9f910a22c8886c88cb88fc15be0c0"; // R5_PRINT_DIGEST=1 prints it (before artifacts recorded their model: 35b4253db8fbc44a54ba9cf1f49e31e8; format v1: a6d5db9f40c2d14fb854912abea45424; pre-epochs: f6d9629b3c18c8a4101cfd5d92bc94b1)
+	const NOUI_DIGEST = "b343043a8af1f6225ea5aa1c7de5b311"; // R5_PRINT_DIGEST=1 prints it (before v3 diagnostics recorded digestState: a1dc1b23c6ef80c8dd689afa4c4e9a6f; before the v3 reply order put open work first and diagnostics counted activity tokens: 81a9f910a22c8886c88cb88fc15be0c0; before artifacts recorded their model: 35b4253db8fbc44a54ba9cf1f49e31e8; format v1: a6d5db9f40c2d14fb854912abea45424; pre-epochs: f6d9629b3c18c8a4101cfd5d92bc94b1)
 	const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 	const shifted = (agoMs: number, prose: number) => {
 		const sm = SessionManager.inMemory(CWD);

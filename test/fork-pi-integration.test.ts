@@ -542,6 +542,46 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		}
 	});
 
+	for (const before of ["before the switch", "at the switch"] as const) test(`a configured summary model that failed ${before} is not called again for the same cut across a switch to a smaller window`, async () => {
+		defaults();
+		process.env.PI_ZIP_SUMMARY_MODEL = "s/sum";
+		const r = await rig(setup);
+		const ctx = r.runner.createContext(), registry: Any = ctx.modelRegistry, complete = registry.complete;
+		const calls: string[] = [];
+		registry.getAvailable = () => [MODEL, { ...MODEL, provider: "s", id: "sum" }];
+		registry.complete = async (m: Any, req: Any, o: Any) => {
+			calls.push(`${m.provider}/${m.id}`);
+			return m.id === "sum" ? { stopReason: "error", content: [], errorMessage: "429 rate_limit_error", usage: { cost: { total: 0 } } } : complete(m, req, o);
+		};
+		const records: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+		r.zip.ledger = (rec: Any) => { records.push(rec); ledger(rec); };
+		try {
+			if (before === "before the switch") {
+				await atThreshold(r);
+				// the provider reported the charge with its usage (0 here): booked as reported, not as an estimate at the session's price
+				const art = r.zip.mine.find((x: Any) => x.cut);
+				expect([art.usd, art.estimated], "a failed call the provider charged is booked at its reported cost").toEqual([0, undefined]);
+			}
+			const latest = r.sm.appendMessage(user("latest"));
+			await r.request();
+			await switchTo(r, 200_000);
+			expect(await threshold(r)).toBe(false);
+			// one call for the cut (the provider error is retried once inside it), wherever it was made
+			expect(calls, "a failed configured summary model is not called again for the same cut").toEqual(["s/sum", "s/sum"]);
+			const comp: Any = r.sm.getBranch().find((e: Any) => e.type === "compaction");
+			expect(comp.firstKeptEntryId).not.toBe(latest);
+			// the record of the applied summary says its digest is stale and how much activity it carries instead
+			const applied = records.find((x) => x.type === "summary");
+			expect(applied).toMatchObject({ digest: "stale", llmOk: false });
+			expect(applied.activityTokens > 0).toBe(true);
+			expect(comp.summary).toContain("possibly stale: 429 rate_limit_error");
+			expect(comp.summary).toContain("## Activity since the digest");
+		} finally {
+			delete process.env.PI_ZIP_SUMMARY_MODEL;
+			await r.shutdown();
+		}
+	});
+
 	test("a running summary is waited for, then compacts its prefix without a second call", async () => {
 		defaults();
 		const r = await rig(setup, { latencyMs: 100 });
@@ -706,6 +746,57 @@ describe("model-switch checkpoints through Pi hooks", () => {
 			expect(decisions.find((d) => d.type === "model_switch_blocked")?.reason).toContain("protected user requests exceed the summary budget");
 		} finally {
 			delete process.env.PI_ZIP_SUMMARY_V2;
+			await r.shutdown();
+		}
+	});
+
+	test("a configured summary model cut at its output cap: one call and none on the session model, its complete part kept, the user told, final for every model", async () => {
+		defaults();
+		process.env.PI_ZIP_SUMMARY_MODEL = "s/sum";
+		const r = await rig(setup);
+		const ctx = r.runner.createContext(), registry: Any = ctx.modelRegistry, complete = registry.complete;
+		const summaryModel = { ...MODEL, provider: "s", id: "sum" };
+		const calls: string[] = [], told: string[] = [];
+		registry.getAvailable = () => [MODEL, summaryModel];
+		registry.complete = async (m: Any, req: Any, o: Any) => {
+			calls.push(`${m.provider}/${m.id}`);
+			if (m.id !== "sum") return complete(m, req, o);
+			const text = ["---OPEN---", "ADD i1: finish the switch work", "---DECISIONS---", "ADD i2: keep the exact suffix", "---TESTS---", "ADD i3: 4 pa"].join("\n");
+			return { stopReason: "length", content: [{ type: "text", text }], usage: { output: 8192, reasoning: 6000, cost: { total: 0.01 } } }; // MODEL.maxTokens caps the call
+		};
+		const notify = r.zip.notify.bind(r.zip);
+		r.zip.notify = (c: Any, text: string, keep?: Any) => { told.push(text); return notify(c, text, keep); };
+		const records: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+		r.zip.ledger = (rec: Any) => { records.push(rec); ledger(rec); };
+		try {
+			await atThreshold(r);
+			expect(calls, "a configured summary model that fails is not replaced by the session model").toEqual(["s/sum"]);
+			const art = r.zip.mine.find((a: Any) => a.cut);
+			expect(art.cut, "a reply cut at the cap keeps its complete operations").toMatchObject({ llmOk: false, llmError: "narrative hit the token cap", writer: "s/sum", salvaged: { ops: 2, stale: ["architecture", "discarded", "tests"] },
+				stopped: { reason: "cap", model: "s/sum", cap: 8192, outputTokens: 8192, reasoningTokens: 6000 } });
+			expect(art.cut.text).toContain("- [i1] finish the switch work");
+			// one evaluation record per produced summary: the model, the stop, what of the reply was kept, and the activity
+			const evals = records.filter((x) => x.type === "summary_eval");
+			expect(evals, "every produced summary is logged for evaluation").toHaveLength(1);
+			expect(evals[0]).toMatchObject({ model: "p/m", writer: "s/sum", format: "v3", llmOk: false, llmError: "narrative hit the token cap", digest: "partial",
+				stopped: { reason: "cap", cap: 8192, reasoningTokens: 6000 }, summaryUsage: { output: 8192, reasoning: 6000 },
+				salvage: { usable: true, stoppedIn: "TESTS", parsed: 2, kept: 2, stale: ["architecture", "discarded", "tests"] },
+				activity: { prevTokens: 0, modified: 0, commits: 0 } });
+			expect([evals[0].activity.requestRefs > 0, evals[0].activity.tokens > 0, evals[0].salvage.cutTail.endsWith("---TESTS---\nADD i3: 4 pa")]).toEqual([true, true, true]);
+			expect(evals[0].estPrefixTokens, "the estimate is kept beside the calibrated count").toBe(art.cut.prefixTokens);
+			expect(art.cut.text).toContain("possibly stale: narrative hit the token cap; sections not updated: architecture, discarded, tests");
+			expect(art.cut.text).toContain("## Activity since the digest");
+			expect(told.filter((t) => t.includes("summary call on s/sum stopped at its 8192-token output cap (6000 of the 8192 output tokens were reasoning); " +
+				"2 digest operations kept; not updated: architecture, discarded, tests")), "the user is told the summary call stopped at its cap").toHaveLength(1);
+			expect(records.find((x) => x.type === "narrative_stopped")).toMatchObject({ reason: "cap", model: "s/sum", salvaged: { ops: 2 } });
+			// another session model would make the same call: the fallback is final for it too, and nothing is written again
+			const other = { ...MODEL, provider: "q", id: "other" };
+			r.setModel(other);
+			await r.runner.emit({ type: "model_select", model: other, previousModel: MODEL, source: "set" });
+			expect(r.zip.ready(r.sm.getBranch()).map((a: Any) => a.key), "a configured summary model's fallback is final for every session model").toEqual([art.key]);
+			expect(calls).toEqual(["s/sum"]);
+		} finally {
+			delete process.env.PI_ZIP_SUMMARY_MODEL;
 			await r.shutdown();
 		}
 	});

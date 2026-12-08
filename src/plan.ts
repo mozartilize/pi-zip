@@ -568,6 +568,13 @@ export interface Cut {
 	usage?: Any;
 	ms: number; // total production time (the narrative model call included)
 	prepared?: boolean; // written in the background (a pi-zip/summary entry): its cost was counted when it was produced
+	/** The configured summary model (PI_ZIP_SUMMARY_MODEL, provider/id) the narrative call was for. Its failure does not depend on
+	 *  the session's model, so its fallback is final for every session model (core.ts readyOf). Absent: the session's model wrote it. */
+	writer?: string;
+	/** The narrative reply stopped early (the output cap or the time limit): why, on which model, and its token counts. */
+	stopped?: { reason: "cap" | "timeout"; model: string; level?: string; cap: number; outputTokens?: number; reasoningTokens?: number };
+	/** What the summary kept of a reply that stopped early: digest operations applied, and the digest sections it did not finish. */
+	salvaged?: { ops: number; stale: string[] };
 }
 
 /** What a run sends from its first request on and persists verbatim at turn_end (F8). */

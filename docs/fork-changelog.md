@@ -4,6 +4,21 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- `PI_ZIP_SUMMARY_MODEL` no longer falls back to the session model. Before, a failed summary call (in one session: 5 of 5
+  calls on `gpt-6-luna:max`, each stopped at the 16K output cap) was repeated on the session model, which cost $0.87 to $2.29
+  per summary and doubled the wait. Now a failure gives the fallback summary, which is final for every session model; an
+  unavailable model makes no call. The user is told once per failure reason. Format v3 fits the conversation to the summary
+  model's window.
+- A v3 reply cut at the output cap or the time limit keeps its complete part (`salvaged` on the cut, `narrative_stopped` in
+  the ledger) and the user is told. The prompt now asks for open work and decisions first, so a cut loses the least needed
+  sections. A time limit is told apart from a cancellation (`narrative timed out`).
+- A stale or partly stale v3 digest carries `## Activity since the digest`, extracted with pi-vcc's extractors (vendored in
+  `src/vcc` at fd079ae, MIT). Its transcript names a user turn by request number instead of repeating the words quoted under
+  Requests. The next full digest update folds it in.
+- New `summary_eval` ledger record per produced summary, and `digest`/`activityTokens` on applied `summary` records, to evaluate
+  the summary model, the salvage of cut replies and the activity later. `summaryUsage` includes reasoning tokens when reported.
+- A failed summary call whose provider reported usage is booked at the reported cost, not estimated at the session's price.
+
 - Targeted `edit` calls no longer deterministically supersede prior reads of the same path as fixed `cold` in the judge.
   Only full-file overwrites (`write`) and identical repeated calls supersede deterministically; reads of edited files stay
   eligible for the judge model instead of early-folding at age 10 while still being worked on. Lookup cues (`lookupRefs`)

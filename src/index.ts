@@ -177,7 +177,7 @@ export default function piZip(pi: ExtensionAPI) {
 	pi.on("agent_before_settle", (e, ctx) => zip.settle(e, ctx));
 	pi.on("before_provider_request", async (e, ctx) => {
 		const guarded = await zip.providerRequest(e, ctx);
-		return recallProviderPayload(e.api ?? ctx?.model?.api, guarded ?? e.payload) ?? guarded;
+		return recallProviderPayload((e as Any).api ?? ctx?.model?.api, guarded ?? e.payload) ?? guarded;
 	});
 	pi.on("model_select", (e) => zip.modelSelect(e.model)); // a mid-run /model has no run start
 	pi.on("tool_call", (e, ctx) => zip.toolCall(e, ctx)); // a recall file named by a built-in tool: this machine's copy, written on demand

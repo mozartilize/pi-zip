@@ -12,3 +12,6 @@ writeFileSync(join(dirname(process.env.PI_ZIP_CACHE_STATS), "welcomed"), "test\n
 process.env.XDG_CACHE_HOME = mkdtempSync(join(tmpdir(), "pi-zip-test-cache-"));
 // ... and reads Pi's global settings (cacheWarming, src/run.ts idleWarming) from a throwaway agent directory, never ~/.pi/agent.
 process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-zip-test-agent-"));
+// ... and writes summaries on the test's session model: a PI_ZIP_SUMMARY_MODEL from the developer's shell names a model the test
+// registries do not have, so every summary would take the no-model fallback (tests that need the override set it themselves).
+delete process.env.PI_ZIP_SUMMARY_MODEL;

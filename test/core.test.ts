@@ -126,6 +126,11 @@ describe("core: plan", () => {
 		expect(texts()).toEqual(["m1:fallback", "m2:legacy fallback", "m3:legacy good"]);
 		expect(texts("a/x")).toEqual(["m1:fallback", "m3:legacy good"]); // its own fallback stays final; an unrecorded writer's is not
 		expect(texts("b/y")).toEqual(["m1:good", "m3:legacy good"]); // another model: the older good summary of the cut, never the fallback
+		// a fallback whose call was for the configured summary model is final for every session model: another would make the same call
+		const viaWriter = [...branch, rec({ head: "", key: "m4", cut: { ...cut("m4", "writer fallback", false), writer: "c/luna" }, usd: 0, model: "a/x" })];
+		const withWriter = (model?: string) => readyOf(viaWriter, [], model).map((a) => `${a.key}:${a.cut!.text}`);
+		expect(withWriter("b/y")).toEqual(["m1:good", "m3:legacy good", "m4:writer fallback"]);
+		expect(withWriter("a/x")).toEqual(["m1:fallback", "m3:legacy good", "m4:writer fallback"]);
 	});
 	test("unused calls retain their own charge when identical summaries are produced on successive heads", () => {
 		const artifact = (head: string, usd: number) => ({ type: "custom", customType: "pi-zip/summary", data: { head, key: "m", cut: { text: "same" }, usd } });

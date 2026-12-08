@@ -91,8 +91,23 @@ If minimal representations still exceed room, the cut fails with `request-budget
 - A summary is written and applied from `min(0.8 * room, 400,000)` tokens on. Below that no summary call is made.
 - `PI_ZIP_SUMMARY_AT` overrides this threshold.
 - `PI_ZIP_SUMMARY_MODEL=provider/id[:level]` (e.g. `github-copilot/gpt-6-luna:high`) runs every summary call on that model instead of
-  the session's, so a quota-billed session model does not pay for them. A model that is unavailable or whose window cannot hold the
-  prompt is skipped; a call on it that fails is retried once on the session model.
+  the session's, so a quota-billed session model does not pay for them. The session model never writes a summary in its place:
+  a call that fails, or a model that is unavailable, gives the fallback summary, and the user is told once per reason. Format v3 fits
+  the conversation to that model's window. The fallback is final for every session model, so a switch does not repeat the call.
+- A v3 reply that stops early (the 16K output cap or the 240 s time limit) keeps its complete part: the digest sections it finished
+  are updated and only the others are marked possibly stale. The user is told the model, the cap, and how much of the output was
+  reasoning. A merge or supersede `DROP` is kept only when the reply also wrote the item it names, or finished every digest section.
+- Whenever any part of the digest is stale, the summary carries `## Activity since the digest`: files changed and read, commits
+  and a ranked transcript, extracted without a model by pi-vcc's extractors (vendored in `src/vcc`, MIT). The transcript does not
+  repeat user words, which the summary already quotes under Requests: a user turn shows its request number (`R12`), and a message
+  without one (an extension's) is left out. It is capped at `PI_ZIP_SUM_V3_ACTIVITY_TOKENS` (2,500) and goes first when the summary
+  is over its room. The next call that updates the whole digest reads it as `<previous-activity>` and drops it.
+- Every summary produced writes a `summary_eval` ledger record: session model, `writer`, format, `llmOk`/`llmError`, time, cost and
+  usage (with reasoning tokens), `stopped`, `digest` (`current`, `partial`, `stale`), `salvage` (section it stopped in, operations
+  parsed and kept, the operation and DROPs set aside, an ignored INTENT, the last 300 characters of the reply), `activity` (tokens,
+  list sizes, transcript lines kept and omitted, request turns, extraction time, tokens carried from the previous summary, omitted
+  for room), `activityFolded` (tokens of the activity a full update folded in) and `rejected`. The `summary` record of an applied
+  summary carries `digest` and `activityTokens`. The same fields stay in the summary's `summaryDiagnostics`.
 - When switching to a smaller window, pi-zip tries folds, then a summary that is ready or running, then an immediate cut.
   If the current request cannot fit, pi-zip stops the run without deleting history.
 - Placeholders include a UTC timestamp of the newest message in their planned view.
