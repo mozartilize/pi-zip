@@ -2,6 +2,7 @@
 // pi-zip searches locally, and the answer call reads the numbered evidence and writes grounded findings, or nothing.
 // It runs only on read (a new user prompt), never on write, and never decides what is stored.
 import { modelRef, reasoningFor } from "../model-pick.ts";
+import { reasonsByDefault } from "../reasoning-policy.ts";
 import { parsePlan, type Plan, planInput, PLAN_SYSTEM } from "./planner.ts";
 import type { Any } from "../util.ts";
 import { type DropStats, PACKET_LIMITS, type RetrievalPacket, validate } from "./packet.ts";
@@ -290,6 +291,8 @@ export interface CallInfo {
 	inTokens?: number;
 	outTokens?: number;
 	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	reasoningTokens?: number;
 	stopReason?: string;
 	replyChars?: number;
 	thinkingChars?: number;
@@ -326,9 +329,12 @@ export class RetrievalConversation {
 			}
 			info.modelSource = this.source;
 			info.model = `${this.model.provider}/${this.model.id}`;
-			// The planner runs at the lowest level the model supports: it only extracts keywords in the background.
+			// The planner runs at the lowest level the provider actually honors: passing "off" on a reasonsByDefault model
+			// (e.g. github-copilot openai-responses) causes pi-ai to omit params.reasoning and fall back to provider-default effort.
 			// A model that gets no level for the answer call gets none here either.
-			const level = o.lowest && this.level !== undefined ? reasoningFor(this.model, "off", this.ctx?.modelRegistry) ?? this.level : this.level;
+			const level = o.lowest && this.level !== undefined
+				? reasoningFor(this.model, reasonsByDefault(this.model) ? undefined : "off", this.ctx?.modelRegistry) ?? this.level
+				: this.level;
 			info.level = level;
 			const timeout = Number(process.env.PI_ZIP_RETRIEVAL_TIMEOUT_MS) > 0 ? Number(process.env.PI_ZIP_RETRIEVAL_TIMEOUT_MS) : 20_000;
 			const sig = AbortSignal.any([AbortSignal.timeout(timeout), ...(this.signal ? [this.signal] : [])]);
@@ -346,6 +352,8 @@ export class RetrievalConversation {
 			info.inTokens = Number(u?.input) || 0;
 			info.outTokens = Number(u?.output) || 0;
 			info.cacheReadTokens = Number(u?.cacheRead) || 0;
+			info.cacheWriteTokens = Number(u?.cacheWrite) || 0;
+			if (Number(u?.reasoning) > 0) info.reasoningTokens = Number(u.reasoning);
 			info.stopReason = res?.stopReason;
 			// Capture returned text before rejecting length/error/abort responses; those are the most useful traces.
 			const reply = (res?.content ?? []).filter((c: Any) => c?.type === "text").map((c: Any) => c.text).join("\n");

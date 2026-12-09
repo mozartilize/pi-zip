@@ -4,6 +4,14 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- The planner no longer requests `reasoning: "off"` on `reasonsByDefault` models (such as GitHub Copilot on the Responses API,
+  where `pi-ai` omits `params.reasoning` and Copilot falls back to its default reasoning effort). Over 289 logged planner calls
+  on `gpt-6-luna` the output was ~4× the visible reply (p50 6.9 s); one identical probe call took 6.1 s at "off" and 2.2 s at
+  `low`. It now uses the lowest level the provider honors (`low` on `gpt-6-luna`).
+- When the retrieval context snapshot exceeds 25,000 words (e.g. near a 400k-token 1M-context compaction), oldest tool-call lines
+  are shed first, then oldest assistant replies, then oldest user prompts, and the latest turn last, preserving chronological order.
+- Retrieval log fixes: `memory_retrieval` keeps scope `folded` separate from `foldedCandidates` (number of folded items cited in
+  the note), and `calls` records `cacheWriteTokens` and `reasoningTokens`.
 - New `PI_ZIP_RETRIEVAL_MODEL=provider/id[:level]` picks the memory planner and answer model without changing the judge's.
   Unset, retrieval keeps using `PI_ZIP_JUDGE_MODEL`, as before. Each call logs `modelSource`; an unavailable named model logs
   which setting named it.

@@ -87,9 +87,10 @@ export function parsePlan(reply: string): Plan | null {
 
 /**
  * Retrieval context bounds (words). The latest compaction summary is kept up to SUMMARY_WORDS (its head and end); the conversation
- * after it fills the rest of CONTEXT_WORDS, newest first. Measured: a summary plus the whole conversation since it (p50 ~10,700
- * words, max ~22,600) let the selector tell what the main agent already knows; three recent turns, with or without the summary,
- * selected fewer needed notes.
+ * after it fills the rest of CONTEXT_WORDS. When over budget, oldest items are shed in three tiers while keeping chronological
+ * order: tool-call lines first, then assistant replies, then user prompts, and the latest turn (last user prompt and its reply)
+ * last of all. User prompts are small (median ~10% of words at the measured >25k-word compaction peaks) and carry the user's
+ * requests and decisions.
  */
 export const CONTEXT_WORDS = 25_000, SUMMARY_WORDS = 8_000, TOOL_ARG_CHARS = 160;
 
@@ -113,12 +114,13 @@ function toolLine(b: Any): string {
 /**
  * The context the planner and the answer selector read: what the main agent sees since the latest compaction. That is the
  * compaction summary, then every user and assistant message after it, each tool call as one line; tool output bodies are left
- * out (they are ~95% of a view, and the ones that matter are folded or searchable). Bounded by CONTEXT_WORDS, oldest dropped.
+ * out (they are ~95% of a view, and the ones that matter are folded or searchable). Bounded by CONTEXT_WORDS, shedding oldest
+ * tool calls first, then oldest assistant replies, then oldest user prompts, then the latest turn.
  */
 export function visibleTail(ctx: Any, prompt = ""): string {
 	let messages: Any[] = [];
 	try { messages = (ctx?.sessionManager?.buildSessionProjection?.()?.entries ?? []).flatMap((e: Any) => e.messages ?? []); } catch { return ""; }
-	const lines: string[] = []; // newest first
+	const items: Array<{ kind: "tool" | "assistant" | "user"; text: string; words: number }> = []; // newest first
 	let summary = "";
 	let i = messages.length - 1;
 	// the new request may already be in the view; the planner reads it separately
@@ -129,20 +131,42 @@ export function visibleTail(ctx: Any, prompt = ""): string {
 		if (role.endsWith("Summary")) { summary = String(m.summary ?? visibleText(m)); break; }
 		if (role === "user") {
 			const t = visibleText(m).trim();
-			if (t) lines.push(`USER: ${t}`);
+			if (t) { const text = `USER: ${t}`; items.push({ kind: "user", text, words: words(text).length }); }
 		} else if (role === "assistant") {
 			const content: Any[] = Array.isArray(m.content) ? m.content : [];
-			for (const b of [...content].reverse()) if (b?.type === "toolCall") lines.push(toolLine(b));
+			for (const b of [...content].reverse()) if (b?.type === "toolCall") { const text = toolLine(b); items.push({ kind: "tool", text, words: words(text).length }); }
 			const t = visibleText(m).trim();
-			if (t) lines.push(`ASSISTANT: ${t}`);
+			if (t) { const text = `ASSISTANT: ${t}`; items.push({ kind: "assistant", text, words: words(text).length }); }
 		}
 	}
+	items.reverse(); // chronological order
 	const head = !summary.trim() ? "" : `[compaction summary]\n${words(summary).length <= SUMMARY_WORDS ? summary.trim() : clipWords(summary, SUMMARY_WORDS)}`;
-	let total = lines.reduce((n, l) => n + words(l).length, 0) + words(head).length;
-	while (lines.length > 1 && total > CONTEXT_WORDS) total -= words(lines.pop()!).length;
+	const headWords = words(head).length;
+	let total = headWords + items.reduce((n, x) => n + x.words, 0);
+	let remaining = items.length;
+	const dropped = new Uint8Array(items.length);
+	// The latest turn (the last user prompt and the reply after it) is what a short new request such as "ok, do it" refers to:
+	// assistant and user items in it are shed only after every older one, then oldest first.
+	let lastTurn = items.length;
+	for (let k = items.length - 1; k >= 0; k--) if (items[k].kind === "user") { lastTurn = k; break; }
+	const tiers: Array<(x: (typeof items)[number], k: number) => boolean> = [
+		(x) => x.kind === "tool",
+		(x, k) => x.kind === "assistant" && k < lastTurn,
+		(x, k) => x.kind === "user" && k < lastTurn,
+		() => true,
+	];
+	for (const inTier of tiers) {
+		for (let k = 0; k < items.length && total > CONTEXT_WORDS && remaining > 1; k++) {
+			if (!dropped[k] && inTier(items[k], k)) {
+				dropped[k] = 1;
+				total -= items[k].words;
+				remaining--;
+			}
+		}
+	}
+	const lines = items.filter((_, k) => !dropped[k]).map((x) => x.text);
 	// a single newest message larger than the budget keeps its start and end
-	if (lines.length === 1 && total > CONTEXT_WORDS) lines[0] = clipWords(lines[0], Math.max(1, CONTEXT_WORDS - words(head).length));
-	lines.reverse();
+	if (lines.length === 1 && total > CONTEXT_WORDS) lines[0] = clipWords(lines[0], Math.max(1, CONTEXT_WORDS - headWords));
 	if (head) lines.unshift(head);
 	return lines.join("\n");
 }

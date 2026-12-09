@@ -390,7 +390,7 @@ export class Memory {
 			own = { text, cited: [...cited] };
 			if (memoryTraceEnabled()) rec.note = text; // the exact text the main model will read, for judging quality later
 			for (const x of evidenceLog) x.cited = cited.has(String(x.handle));
-			Object.assign(rec, { findings: packet.findings.length, folded: packet.foldedCandidates.length, chars: text.length, revision });
+			Object.assign(rec, { findings: packet.findings.length, foldedCandidates: packet.foldedCandidates.length, chars: text.length, revision });
 		} catch (err) {
 			rec.error = errText(err);
 		} finally {
@@ -458,7 +458,8 @@ export class Memory {
 		rec.drops = drops ?? undefined;
 		rec.calls = conv.calls.map((c: CallInfo) => ({
 			step: c.step, model: c.model, modelSource: c.modelSource, level: c.level, ms: c.ms, costUsd: c.costUsd,
-			inTokens: c.inTokens, outTokens: c.outTokens, cacheReadTokens: c.cacheReadTokens,
+			inTokens: c.inTokens, outTokens: c.outTokens, cacheReadTokens: c.cacheReadTokens, cacheWriteTokens: c.cacheWriteTokens,
+			...(c.reasoningTokens ? { reasoningTokens: c.reasoningTokens } : {}),
 			stopReason: c.stopReason, replyChars: c.replyChars, thinkingChars: c.thinkingChars,
 			...(c.error ? { error: c.error } : {}), ...(c.reply !== undefined ? { reply: c.reply } : {}),
 		}));
@@ -575,7 +576,7 @@ export class Memory {
 			const cited = [...new Set([...packet.findings.flatMap((x) => x.sourceHandles), ...packet.foldedCandidates.map((x) => x.handle)])];
 			if (memoryTraceEnabled()) rec.note = text;
 			for (const x of evidenceLog) x.cited = cited.includes(String(x.handle));
-			Object.assign(rec, { findings: packet.findings.length, folded: packet.foldedCandidates.length, chars: text.length, revision });
+			Object.assign(rec, { findings: packet.findings.length, foldedCandidates: packet.foldedCandidates.length, chars: text.length, revision });
 			const snap = this.captureDelivery(ctx, text, cited);
 			this.queryDeliveries.push({ requestId, question, text, cited, entries: snap.entries, baseline: snap.baseline, toolCallId });
 			return { text, found: true, cited };

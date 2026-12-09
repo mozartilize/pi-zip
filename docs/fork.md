@@ -192,8 +192,9 @@ Key memory properties:
   sources come before folded outputs (a folded output keeps its placeholder with handle and key lines in the view).
 - **Input packing:** The answer call receives at most 48,000 characters of evidence.
   Planner and answer share one request-time snapshot of the context since the latest compaction: its summary (up to 8,000 words),
-  then every user and assistant message after it with each tool call as one line and tool outputs left out, capped at 25,000 words
-  with the oldest turns dropped first. The selector needs this to tell what the main agent already knows.
+  then every user and assistant message after it with each tool call as one line and tool outputs left out, capped at 25,000 words.
+  Over budget, oldest tool calls are shed first, then oldest assistant replies, then oldest user prompts, and the latest turn (last
+  user prompt and its reply) last of all, preserving chronological order. The selector needs this to tell what the main agent already knows.
   Later tools, steers or a successor run do not replace that snapshot.
 - **Known check:** every item listed as needed states where the agent can already get its fact (`recent`, `summary`, `workspace`
   for an old copy of a file the task reads anyway, or `no`). Only `no` items are kept.

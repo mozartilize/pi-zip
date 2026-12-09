@@ -593,6 +593,60 @@ describe("retrieval context (visibleTail)", () => {
 		expect(text.indexOf("MIDDLE")).toBeLessThan(text.indexOf("NEWEST"));
 	});
 
+	test("over budget, oldest tool calls are shed before any assistant or user message", () => {
+		const big = (tag: string, n: number) => `${tag} ` + "w ".repeat(n);
+		// 200 tool calls * ~12 words = ~2,400 words; assistant messages = 24,000 words -> total ~26,400 > 25,000
+		const oldCalls = Array.from({ length: 150 }, (_, i) => ({ command: `old_cmd_${i} a b c d e f g h i` }));
+		const newCalls = Array.from({ length: 50 }, (_, i) => ({ command: `new_cmd_${i} a b c d e f g h i` }));
+		const text = visibleTail(view(
+			u("OLD-USER"), a(big("OLD-ASST", 12_000), ...oldCalls),
+			u("NEW-USER"), a(big("NEW-ASST", 12_000), ...newCalls),
+		));
+		expect(text.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(CONTEXT_WORDS);
+		expect(text).toContain("OLD-USER");
+		expect(text).toContain("OLD-ASST");
+		expect(text).toContain("NEW-USER");
+		expect(text).toContain("NEW-ASST");
+		expect(text).not.toContain("old_cmd_0"); // oldest tool call dropped
+		expect(text).toContain("new_cmd_49"); // newest tool call kept
+	});
+
+	test("when still over budget without tool calls, oldest assistant replies drop while all user prompts stay in order", () => {
+		const big = (tag: string, n: number) => `${tag} ` + "w ".repeat(n);
+		const text = visibleTail(view(
+			u("USER-1"), a(big("ASST-1", 10_000), { command: "tool_1" }),
+			u("USER-2"), a(big("ASST-2", 10_000), { command: "tool_2" }),
+			u("USER-3"), a(big("ASST-3", 10_000), { command: "tool_3" }),
+		));
+		expect(text.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(CONTEXT_WORDS);
+		// all tool calls dropped; ASST-1 dropped; all 3 user prompts + ASST-2 + ASST-3 kept in chronological order
+		for (const gone of ["tool_1", "tool_2", "tool_3", "ASST-1"]) expect(text).not.toContain(gone);
+		for (const kept of ["USER-1", "USER-2", "USER-3", "ASST-2", "ASST-3"]) expect(text).toContain(kept);
+		expect(text.indexOf("USER-1")).toBeLessThan(text.indexOf("USER-2"));
+		expect(text.indexOf("USER-2")).toBeLessThan(text.indexOf("ASST-2"));
+		expect(text.indexOf("ASST-2")).toBeLessThan(text.indexOf("USER-3"));
+		expect(text.indexOf("USER-3")).toBeLessThan(text.indexOf("ASST-3"));
+	});
+
+	test("when user prompts alone overflow, older ones go but the latest turn's reply survives", () => {
+		const big = (tag: string, n: number) => `${tag} ` + "w ".repeat(n);
+		// ~27,000 words: two long pasted prompts plus two short replies. Dropping every assistant reply first would lose PROPOSAL,
+		// the answer a follow-up like "ok, do it" refers to.
+		const text = visibleTail(view(
+			u(big("PASTE-1", 14_000)), a("OLD-REPLY"),
+			u(big("PASTE-2", 12_000)), a("PROPOSAL"),
+		));
+		expect(text.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(CONTEXT_WORDS);
+		for (const gone of ["PASTE-1", "OLD-REPLY"]) expect(text).not.toContain(gone);
+		for (const kept of ["PASTE-2", "PROPOSAL"]) expect(text).toContain(kept);
+	});
+
+	test("a latest turn over the budget by itself is still cut to the budget, newest kept", () => {
+		const text = visibleTail(view(u("OLDER"), a("OLDER-REPLY"), u("PASTE " + "w ".repeat(CONTEXT_WORDS + 500)), a("LATEST-REPLY")));
+		expect(text.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(CONTEXT_WORDS);
+		expect(text).toContain("LATEST-REPLY");
+	});
+
 	test("a single newest message over the budget keeps its start and end", () => {
 		const text = visibleTail(view(u("START " + "w ".repeat(CONTEXT_WORDS + 100) + "END")));
 		expect(text.startsWith("USER: START")).toBe(true); expect(text.endsWith("END")).toBe(true);
@@ -900,7 +954,7 @@ describe("Memory at a new user prompt", () => {
 		expect(note).toMatchObject({ found: true });
 		expect(note!.text).toMatch(new RegExp(`Evidence: ${handleFor("a3")} \\([0-9.]+ (min|h|d) ago\\) \\[earlier conclusion\\]`));
 		expect(note!.text).not.toContain(handleFor("a6"));
-		expect(retrieval).toMatchObject({ findings: 1, folded: 0, stage: "prepared" });
+		expect(retrieval).toMatchObject({ findings: 1, folded: 0, foldedCandidates: 0, stage: "prepared" });
 		// the own-words search that ran while the planner was in flight is recorded, to compare with the planner's search
 		expect(retrieval.early).toMatchObject({ candidates: expect.any(Number), handles: expect.arrayContaining([handleFor("a3")]) });
 	});
@@ -1392,9 +1446,15 @@ describe("Memory at a new user prompt", () => {
 	});
 
 	test("reasoning: the planner at the lowest level, the answer low by default; explicit level wins; non-reasoning models send none", async () => {
+		const copilotLuna = {
+			provider: "github-copilot", id: "gpt-6-luna", api: "openai-responses", reasoning: true,
+			thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: "medium", high: "high" },
+		};
 		const cases: Array<[Partial<Any>, string | undefined, string | undefined, string | undefined]> = [
 			[{ reasoning: true }, undefined, "off", "low"],
 			[{ reasoning: true }, "p/cheap:high", "off", "high"],
+			[copilotLuna, "github-copilot/gpt-6-luna", "low", "low"], // github-copilot openai-responses omits params.reasoning on "off"
+			[copilotLuna, "github-copilot/gpt-6-luna:high", "low", "high"],
 			[{ reasoning: false }, undefined, undefined, undefined],
 			[{}, undefined, undefined, undefined], // no capability metadata: provider default
 		];
@@ -1510,7 +1570,7 @@ describe("Memory at a new user prompt", () => {
 			expect(res.found).toBe(true);
 			expect(res.cited).toEqual([handleFor("r2")]);
 			expect(res.text).toContain("30000ms");
-			expect(logs.find((r) => r.type === "memory_retrieval")).toMatchObject({ mode: "query", stage: "prepared", hidden: 1, compacted: 0 });
+			expect(logs.find((r) => r.type === "memory_retrieval")).toMatchObject({ mode: "query", stage: "prepared", hidden: 1, compacted: 0, folded: 1, foldedCandidates: 0 }); // folded: the scope count, not the note's
 		} finally { mem.shutdown(); delete process.env.PI_ZIP_RETRIEVAL; }
 
 		// Compacted branch still triggers automatic background retrieval.
@@ -1616,6 +1676,37 @@ describe("Memory at a new user prompt", () => {
 		expect(words.retrieval.evidence.every((x: Any) => ["words", "paired", "graph"].includes(x.via))).toBe(true);
 		const planned = await run([PLAN, ANSWER]);
 		expect(planned.retrieval.evidence.map((x: Any) => x.via)).toContain("-/how");
+	});
+
+	test("prepared records keep scope folded count separate from foldedCandidates and log cacheWrite/reasoning tokens", async () => {
+		const entries = [
+			...fixtureEntries(),
+			asst("a7", "om", [call("c7", "bash", { command: "echo post-compact" })]),
+			result("r7", "a7", "c7", "bash", "post-compact output"),
+		];
+		const s = fakeSession(entries, { leaf: "r7", hidden: COMPACTED, folded: ["r7"] });
+		const replies = [PLAN, ANSWER];
+		let idx = 0;
+		const model = { provider: "p", id: "cheap", contextWindow: 100_000, cost: { input: 0.1 }, maxTokens: 8000 };
+		const reg = {
+			getAvailable: async () => [model],
+			complete: async () => ({
+				role: "assistant", stopReason: "stop",
+				content: [{ type: "text", text: replies[idx++] ?? "{}" }],
+				usage: { input: 3, output: 120, cacheRead: 0, cacheWrite: 24_500, reasoning: 85, cost: { total: 0.004 } },
+			}),
+		};
+		const logs: Any[] = [];
+		const mem = new Memory((r) => logs.push(r));
+		const ctx = { ...s.ctx, modelRegistry: reg };
+		mem.sessionStart(ctx);
+		await mem.beforeAgentStart(ctx, { messageType: "user", prompt: PROMPT });
+		await mem.settled();
+		mem.shutdown();
+		const retrieval = logs.find((r) => r.type === "memory_retrieval");
+		expect(retrieval).toMatchObject({ stage: "prepared", findings: 1, folded: 1, foldedCandidates: 0 });
+		expect(retrieval.hidden).toBe(retrieval.compacted + retrieval.folded);
+		expect(retrieval.calls[0]).toMatchObject({ inTokens: 3, outTokens: 120, cacheReadTokens: 0, cacheWriteTokens: 24_500, reasoningTokens: 85 });
 	});
 });
 
