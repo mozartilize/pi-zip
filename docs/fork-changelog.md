@@ -4,6 +4,8 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- A prompt that is only an expanded skill (no text of its own) is a continuation of the request before it, decided without the
+  planner call. Before, the planner got an empty request, returned no queries, and the record was logged as a plan error.
 - Notes no longer cite internal evidence IDs (`E1`, `E2`, ...) in their text: the instructions forbid it, and `parseReply`
   replaces a leaked ID with that item's handle unless the token is literal text in the cited evidence or that item.
 - The planner no longer requests `reasoning: "off"` on `reasonsByDefault` models (such as GitHub Copilot on the Responses API,

@@ -12,7 +12,7 @@ import { sqliteAvailable } from "./ledger/db.ts";
 import { ageOf, type CallInfo, memoryTraceEnabled, requestText, RetrievalConversation, RELEVANCE_POLICY, retrievalModelSetting } from "./retrieval/assistant.ts";
 import { type DropStats, PACKET_LIMITS, renderPacket } from "./retrieval/packet.ts";
 import { type Plan, visibleTail } from "./retrieval/planner.ts";
-import { compactedOutputs, DEFAULT_LIMITS, hiddenOutputs, type Query, queryOf, retrieve, type Scope, scopeOf } from "./retrieval/search.ts";
+import { compactedOutputs, DEFAULT_LIMITS, hiddenOutputs, type Query, queryOf, retrieve, type Scope, scopeOf, userText } from "./retrieval/search.ts";
 import { noteTerms, reusedTerms, written } from "./retrieval/usage.ts";
 import type { Any } from "./util.ts";
 
@@ -317,7 +317,11 @@ export class Memory {
 			// what the answer selector treats as the request's context. Both calls receive the same snapshot (bounded by CONTEXT_WORDS).
 			const recent = visibleTail(ctx, e.prompt);
 			rec.contextChars = recent.length;
-			const planned = conv.plan(requestText(e.prompt), recent);
+			// A prompt with no text of its own (only an expanded skill) applies that skill to the work before it: a continuation, decided
+			// without the planner call (which would only see an empty request).
+			const ownText = userText(e.prompt);
+			if (!ownText) rec.plan = "skipped: no request text";
+			const planned = ownText ? conv.plan(requestText(e.prompt), recent) : Promise.resolve<Plan>({ continue: true, queries: [] });
 			planned.catch(() => {}); // owned by the background step
 			// The prompt's own words are searched while the planner call is in flight: the main model waits for this only.
 			let t = Date.now();

@@ -995,6 +995,15 @@ describe("Memory at a new user prompt", () => {
 		expect([none.sent.length, none.note?.found, none.note?.text, none.retrieval.skip]).toEqual([1, false, "", "no candidates"]);
 	});
 
+	test("a prompt that is only an expanded skill is a continuation without any model call; skill plus own words still plans", async () => {
+		const skill = '<skill name="asd-ste100" location="/s/SKILL.md">\nRewrite text so that sockets and retry are unambiguous.\n</skill>';
+		const only = await run([ANSWER], { messageType: "user", prompt: `${skill}\n` });
+		expect([only.sent.length, only.note?.found, only.note?.text, only.retrieval.skip, only.retrieval.plan]).toEqual([0, false, "", "continuation", "skipped: no request text"]);
+		expect(only.retrieval.calls).toEqual([]);
+		const withWords = await run(['{"continue":true,"queries":[]}'], { messageType: "user", prompt: `${skill}\napply it to the draft` });
+		expect([withWords.sent.length, withWords.retrieval.skip, withWords.retrieval.plan]).toEqual([1, "continuation", undefined]);
+	});
+
 	test("the main model waits for the own-words search only; the plan and answer run on, and only the current live run receives it", async () => {
 		for (const action of ["keep", "end", "tree", "compact", "session", "shutdown", "new-prompt"]) {
 			const s = fakeSession(withSibling(), { leaf: "om", hidden: COMPACTED });
