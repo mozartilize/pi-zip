@@ -40,6 +40,8 @@ interface Bg {
 	aborted: boolean;
 	promise: Promise<Cut | null>;
 	controller: AbortController;
+	startedAt: number;
+	model: string;
 	estUsd: number; // what the call is billed for its input if it is aborted after the provider took it: the prefix it reads, uncached
 }
 
@@ -131,7 +133,7 @@ export class Zip implements ZipControl {
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private timerGen = 0;
 	private wireLedgered = false;
-	private model: Any;
+	protected model: Any;
 	private conflictNoticed = false;
 	private ttlNoticed = false;
 	private runUserSeen = 0;
@@ -365,7 +367,7 @@ export class Zip implements ZipControl {
 	}
 
 	/** The token scale of model `key` ("provider/id"), read from the branch. */
-	private scaleAt(ctx: Any, entries: Any[] | undefined, key: string): Scale {
+	protected scaleAt(ctx: Any, entries: Any[] | undefined, key: string): Scale {
 		return scaleOf(entries ?? [], this.branch(ctx), this.sysInfo(ctx), key);
 	}
 
@@ -648,7 +650,7 @@ export class Zip implements ZipControl {
 		s.nat = await this.inputCompaction(ctx);
 		const ready = this.readyArts(this.branch(ctx)).length > 0;
 		if (s.clk.cold && this.bg && !ready) s.note = { native: "summary not finished when the prompt came" };
-		if (ready && !s.nat) await this.compactReady(ctx, e, s, "input");
+		if (!s.nat && (ready || s.clk.src === "model switch")) await this.compactReady(ctx, e, s, "input");
 		s.head = headOf(this.branch(ctx));
 		if (runs === this.runStarts) this.start = s; // a run that started meanwhile is not this prompt's: it read its own start
 		else this.ledger({ type: "start_dropped", reason: "a run started while the prompt's input was handled", native: !!s.nat });
@@ -859,7 +861,7 @@ export class Zip implements ZipControl {
 	 * compaction going in, or a failure, ends the native path for the process (endNative). A compaction not finished by the deadline is
 	 * cancelled (at the idle door, while no run is announced); the second such miss in a row ends the path too, and a summary prepared for a context another extension's compaction has replaced is never used (its head is gone).
 	 */
-	private async nativeSummary(ctx: Any, e: Any, s: Start, door: "input" | "idle" = "input"): Promise<void> {
+	private async nativeSummary(ctx: Any, e: Any, s: Start, door: "input" | "idle" = "input", waited?: { key: string; ms: number }): Promise<void> {
 		const branch = this.branch(ctx);
 		const pre = ((ctx.sessionManager.buildSessionProjection() as Any)?.entries ?? []) as Any[];
 		const skip = (reason: string) => {
@@ -869,18 +871,36 @@ export class Zip implements ZipControl {
 		// Select once with the prompt Pi is about to append; its jointly priced folds become the first request's plan.
 		const pending = pendingPrompt(e), entries = pending ? [...pre, pending] : pre;
 		const { pWarm, pause, cold } = s.clk;
+		const switching = s.clk.src === "model switch";
 		const d = decideEdits({ at: "native", justEdited: this.justEdited, pWarm, entries, ready: this.ready(branch),
-			opts: (cutAt, foldsOnly, ready) => this.opts(ctx, !pending, entries, pWarm, pause, cutAt, foldsOnly, ready) });
+			opts: (cutAt, foldsOnly, ready) => {
+				const r = this.opts(ctx, !pending, entries, pWarm, pause, cutAt, foldsOnly, ready);
+				if (switching && door === "input" && this.switchSummaryAllowed()) r.o.switchSummary = true;
+				return r;
+			} });
 		for (const n of d.notes) this.ledger(n);
 		if (d.kind === "b2b") return skip("a warm return right after an edited request makes no edit (b2b)");
 		const { o, cal, p } = d;
 		const art = p && p.cutIdx !== null ? this.readyArts(branch).find((a) => a.key === p.firstKeptEntryId) : undefined;
+		if (waited && art?.key !== waited.key) return skip("switch plan changed while waiting");
+		if (switching && door === "input" && !art && !waited && !d.produce?.atRoom) {
+			const gate = this.nativeGate(ctx, branch, pre);
+			if (gate) return skip(gate);
+			const runs = this.runStarts, inputs = this.inputs, t0 = performance.now();
+			const key = await this.waitForSwitch(ctx, o, d.produce, s.clk, entries);
+			if (!key) return;
+			if (!this.active() || this.inRun || runs !== this.runStarts || inputs !== this.inputs || ctx.signal?.aborted ||
+				s.model !== modelKey(ctx.model) || s.head !== headOf(this.branch(ctx))) return skip("switch interrupted");
+			// Re-price the actual artifact with the current projection. Never wait twice or take another cut.
+			return this.nativeSummary(ctx, e, s, door, { key, ms: Math.round(performance.now() - t0) });
+		}
 		if (!p || !art?.cut) return skip(!p || p.cutIdx === null ? "the summary does not fit this plan: the plan at the prompt has no cut" : this.bg?.key === p.firstKeptEntryId ? "summary not finished when the prompt came" : "the summary does not fit this plan: the plan at the prompt cuts elsewhere");
 		const cut = art.cut;
 		if (p.folds.some((t) => p.blocks.findIndex((b) => b.entryId === t.entryId) < p.cutIdx!)) throw new Error("native fold target must be kept after the cut");
 		if (checkEdits(p.blocks, p.userTurns, p.folds, cut)) return skip("guard");
 		const gate = this.nativeGate(ctx, branch, pre);
 		if (gate) return skip(gate);
+		if (switching && !p.atRoom && !this.allowSwitchReady(ctx, o, p, cut, s.clk, entries)) return skip("switch deferred");
 		const before = Math.round(p.ctxTokens);
 		const trigger: Cut["trigger"] = cold ? "cold" : "valve"; // the return that adopts it labels it (written early for a warm one, say)
 		const compaction = { summary: cut.text, firstKeptEntryId: cut.firstKeptEntryId, tokensBefore: before, details: { by: PRODUCT, via: "native", trigger, ...(door === "idle" ? { door } : {}) }, usage: cut.usage };
@@ -953,7 +973,7 @@ export class Zip implements ZipControl {
 		// draft of the same kind is booked: a cold return's saves a rewrite, a warm one is a valve edit of the warm cache
 		const cutSaved = Math.round(p.scale.c * (cut.prefixTokens - cut.summaryTokens));
 		this.rent = 0;
-		s.nat = { cut, before, after: Math.round(p.ctxAfterFolds - cutSaved), o, cal, p };
+		s.nat = { cut, before, after: Math.round(p.ctxAfterFolds - cutSaved), o, cal, p, ...(waited ? { waitMs: waited.ms } : {}) };
 		const st = this.stats;
 		st.summaries++;
 		st.summarizedTokens += cutSaved;
@@ -963,7 +983,7 @@ export class Zip implements ZipControl {
 			st.pressureEdits++;
 			st.pressureRewriteTokens += before;
 		}
-		this.ledger({ type: "summary", via: "native", ...(door === "idle" ? { door } : {}), handlerMs, trigger, source: cold ? "settle" : "valve", count: cut.count, tokensBefore: before, prefixTokens: Math.round(p.scale.c * cut.prefixTokens), summaryTokens: Math.round(p.scale.c * cut.summaryTokens), ms: cut.ms, compactMs: ms, askMs, waitedMs: 0, llmOk: cut.llmOk, llmError: cut.llmError, costUsd: cut.costUsd, ...this.usageOf(cut), ...this.digestOf(cut) });
+		this.ledger({ type: "summary", via: "native", ...(door === "idle" ? { door } : {}), handlerMs, trigger, source: cold ? "settle" : "valve", count: cut.count, tokensBefore: before, prefixTokens: Math.round(p.scale.c * cut.prefixTokens), summaryTokens: Math.round(p.scale.c * cut.summaryTokens), ms: cut.ms, compactMs: ms, askMs, waitedMs: waited?.ms ?? 0, llmOk: cut.llmOk, llmError: cut.llmError, costUsd: cut.costUsd, ...this.usageOf(cut), ...this.digestOf(cut) });
 	}
 
 	protected cancelDoor() {
@@ -1397,7 +1417,7 @@ export class Zip implements ZipControl {
 		const controller = new AbortController();
 		const prevSum = p.blocks[0]?.kind === "summary" ? p.blocks[0].tokens : 0;
 		const estUsd = (p.scale.c * Math.max(0, p.prefixTokens - prevSum) * (Number(ctx?.model?.cost?.input) || 0)) / 1e6;
-		const bg: Bg = { key, head, aborted: false, promise: Promise.resolve(null), controller, estUsd };
+		const bg: Bg = { key, head, aborted: false, promise: Promise.resolve(null), controller, startedAt: performance.now(), model, estUsd };
 		const end = () => { if (this.bg === bg) this.bg = null; };
 		bg.promise = this.buildSummary(p, ctx, controller.signal)
 			.then((c) => {
@@ -1635,12 +1655,14 @@ export class Zip implements ZipControl {
 				this.timer = null;
 				if (gen !== this.timerGen || this.inRun || !this.active()) return;
 				this.want("model_select", c);
+				if (!this.bg) void this.prewarmSwitch(c);
 				this.armDoor(c, false);
 			}, 1500);
 			this.timer.unref?.();
 			return;
 		}
 		this.want("model_select", c);
+		if (!this.bg) void this.prewarmSwitch(c);
 		this.armDoor(c, false);
 	}
 
@@ -1868,6 +1890,10 @@ export class Zip implements ZipControl {
 	protected onShutdown(): void {}
 	protected materializeRequests(_ctx: Any): string | null { return null; }
 	protected async inputCompaction(_ctx: Any): Promise<NativeRun | null> { return null; }
+	protected async waitForSwitch(_ctx: Any, _o: PlanOpts, _p: PlanResult | null, _clk: ColdInfo, _entries: Any[]): Promise<string | null> { return null; }
+	protected allowSwitchReady(_ctx: Any, _o: PlanOpts, _p: PlanResult, _cut: Cut, _clk: ColdInfo, _entries: Any[]): boolean { return true; }
+	protected async prewarmSwitch(_ctx: Any): Promise<void> {}
+	protected switchSummaryAllowed(): boolean { return false; }
 	protected thresholdCompaction(_e: Any, _ctx?: Any): Any { return undefined; }
 	protected extendAvailability(_branch: Any[], _out: Avail[]): void {}
 	protected contextBlocked(_ctx: Any, _messages: Any[]): boolean { return false; }

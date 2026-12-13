@@ -108,6 +108,19 @@ If minimal representations still exceed room, the cut fails with `request-budget
   list sizes, transcript lines kept and omitted, request turns, extraction time, tokens carried from the previous summary, omitted
   for room), `activityFolded` (tokens of the activity a full update folded in) and `rejected`. The `summary` record of an applied
   summary carries `digest` and `activityTokens`. The same fields stay in the summary's `summaryDiagnostics`.
+- On a model switch with room left, Model S compares first-request cost in USD before writing the new model's cache, keeping all
+  cut and turn guards. Target scale uses direct usage, a same-tokenizer transfer, or an approximate family ratio from the prior
+  model's calibrated density. Target and writer use Pi's registry rates (`zero-price` gives no incentive to compact early). A
+  compatible running summary on the same head is reused at no extra cost. At or above `summaryThreshold` (the same gate as
+  `turn_end`), any positive gain applies, including a READY stale or partial fallback: if `turn_end` would apply it later, holding
+  costs more. A stale summary that `turn_end` would not apply soon still applies early (logged as `turnEndWithin: null`). Below it, only a READY current digest applies, unless `PI_ZIP_SWITCH_BELOW_THRESHOLD=1`
+  (experimental, off by default) lets the switch cut and pre-warm when savings exceed the recovery cost `Q`: the measured
+  extra recovery requests after a compaction (0.75 per 20 requests; `PI_ZIP_SWITCH_RECOVERY_REQUESTS` overrides it), priced
+  on the target at the compacted size. Each final decision logs a `switch_quality` record after 20 requests (recovery counts
+  and cost, user corrections, and a replay anchor) to re-estimate it.
+  `PI_ZIP_SWITCH_WAIT_MS` limits additional prompt delay (default 180,000; `0` disables waiting, not READY reuse);
+  `PI_ZIP_SWITCH_MS_PER_USD` optionally caps delay per estimated dollar saved. Timeout releases the prompt without cancelling the
+  producer. `switch_eval` logs the decision; `summary` confirms application.
 - When switching to a smaller window, pi-zip tries folds, then a summary that is ready or running, then an immediate cut.
   If the current request cannot fit, pi-zip stops the run without deleting history.
 - Placeholders include a UTC timestamp of the newest message in their planned view.

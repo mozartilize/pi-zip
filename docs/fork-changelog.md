@@ -4,6 +4,16 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- On a cold model switch with room left, Model S compacts before the first request on the new model when that is
+  cheaper, priced on Pi's registry rates for the exact target and summary writer (`zero-price` gives no incentive). Before,
+  the new model wrote its cache for the whole old view and a summary applied one request later wrote it again. A compatible
+  running summary is reused; a typed prompt waits up to `PI_ZIP_SWITCH_WAIT_MS` (180 s) for it; `switch_eval` logs each
+  decision. At or above `summaryThreshold`, any ready summary with a positive first-request gain applies, stale included.
+  Below it, early compaction is opt-in (`PI_ZIP_SWITCH_BELOW_THRESHOLD=1`): the gain must exceed `Q`, the measured extra
+  recovery cost of compacting (0.75 extra recovery requests per 20, priced on the target; `PI_ZIP_SWITCH_RECOVERY_REQUESTS`),
+  and the digest must be current.
+- `switch_quality` follows every final switch decision for 20 requests (recalls, rereads, recovery requests and their cost,
+  user corrections, `turnEndWithin`) with a replay anchor, to re-estimate `Q` and measure what it leaves out.
 - A prompt that is only an expanded skill (no text of its own) is a continuation of the request before it, decided without the
   planner call. Before, the planner got an empty request, returned no queries, and the record was logged as a plan error.
 - A prepared retrieval note is injected even when another extension decorated the prompt in `context_with_system`.

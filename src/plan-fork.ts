@@ -41,6 +41,8 @@ declare module "./plan.ts" {
 		};
 		/** Output diagnostic, overwritten on each plan; sizes are calibrated whole-context tokens. */
 		summaryGate?: SummaryGate;
+		/** Allow candidate cut computation below summaryThreshold on a cold model switch (Model S prices the cut in USD). */
+		switchSummary?: boolean;
 		/** Newest message time (ms) in the view this plan was made from, stamped into new placeholders: every request before it saw the
 		 *  output in full. Taken from the session, not the clock, so the same view always renders the same placeholder bytes. */
 		foldedAt?: number;
@@ -58,9 +60,9 @@ declare module "./plan.ts" {
 }
 
 const PROTECT_USER_TURNS = 2; // as plan.ts
-const SUMMARY_FLOOR = 1000; // as plan.ts
-const SUMMARY_CAP = 8000; // as plan.ts
-const SUMMARY_RATIO = 0.1; // as plan.ts
+export const SUMMARY_FLOOR = 1000; // as plan.ts
+export const SUMMARY_CAP = 8000; // as plan.ts
+export const SUMMARY_RATIO = 0.1; // as plan.ts
 export { summaryThreshold } from "./summary-pressure.ts";
 export type { Call };
 
@@ -186,7 +188,7 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 	const prevSum = blocks[0]?.kind === "summary" ? blocks[0].tokens : 0;
 	// The skeleton can leave as little as 300 narrative tokens. Reserve merges at that smallest possible epoch budget.
 	recordPressure(ctxAfterFolds);
-	const canSummarise = o.summaryGate!.eligible;
+	const canSummarise = o.summaryGate!.eligible || (!!o.switchSummary && !o.foldsOnly);
 	const mergeWork: MergeWork = prevSum && !o.foldsOnly && canSummarise && ctxAfterFolds > coldCap
 		? estimateMergeWork(String(blocks[0].msg.summary ?? ""), 300, c, o.model)
 		: { inputTokens: 0, outputTokens: 0, merges: 0 };
@@ -219,6 +221,7 @@ export function plan(entries: Any[], o: PlanOpts): { f: PlanResult; c: PlanResul
 		const X = c * pre[k], Sr = c * S(pre[k]);
 		if (o.rescue) return X > Sr; // any shrinking cut: the window, not the price, decides
 		if (X < 2 * Sr) return false;
+		if (o.switchSummary && !o.summaryGate!.eligible) return true; // Model S prices sub-threshold switch cuts in USD
 		const call = law.pr.w * (c * Math.max(0, pre[k] - prevSum) + activeInput) + law.pr.out * Math.min(c * S(pre[k]), NARRATIVE_MAX) + mergeCall;
 		return gate("summary", X, Sr, null, call, Sr, undefined, undefined, false, blocks[k].entryId ?? undefined)
 			&& gate("plan", real(ctxEst), real(ctxAfterFolds - pre[k] + S(pre[k])), room, call, real(ctxAfterFolds - pre[k] + S(pre[k])), undefined, true);
@@ -243,7 +246,7 @@ export function selectPlan(q: ReturnType<typeof plan>, o: PlanOpts): PlanResult 
 	const a = o.cutAt === undefined ? q.a : q.a?.firstKeptEntryId === o.cutAt ? q.a : null;
 	const judged = (p: PlanResult) => p.judged ? { ...p, ...p.judged, judged: undefined } : p;
 	if (a && !o.deferSummary && test(a, true)) return judged(a);
-	if (!o.application && !o.foldsOnly && o.cutAt === undefined && q.c && o.summaryGate?.eligible) return q.c;
+	if (!o.application && !o.foldsOnly && o.cutAt === undefined && q.c && (o.summaryGate?.eligible || o.switchSummary)) return q.c;
 	return test(q.f) ? judged(q.f) : null;
 }
 

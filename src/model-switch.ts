@@ -1,11 +1,12 @@
 // Model-switch fitting is fork policy. The runtime supplies planning, background work and commit hooks.
 import { modelKey } from "./cache.ts";
 import { headOf, checkEdits, type Artifact } from "./core.ts";
-import { compactionRoom, type Cut, type PlanOpts, type PlanResult, type Scale } from "./plan.ts";
+import { C0, C_MAX, C_MIN, compactionRoom, guardTerms, modelFamily, NARRATIVE_CALL_MAX,
+	type Cut, type PlanOpts, type PlanResult, type Scale } from "./plan.ts";
 import { foldPlaceholder } from "./fold-policy.ts";
 import { summaryV2 } from "./summary-engine.ts";
-import type { plan } from "./plan-fork.ts";
-import { type Any, PRODUCT, tokensOf } from "./util.ts";
+import { SUMMARY_CAP, SUMMARY_FLOOR, SUMMARY_RATIO, type plan } from "./plan-fork.ts";
+import { type Any, clamp, envInt, PRODUCT, tokensOf } from "./util.ts";
 const errText = (err: unknown) => err instanceof Error ? err.message : String(err);
 export interface SwitchPlan { o: PlanOpts; cal: Scale; p: PlanResult }
 export interface SwitchPending extends SwitchPlan { key: string; cut: Cut; before: number; after: number; waitMs: number }
@@ -23,6 +24,146 @@ interface SwitchHost {
 	stop(reason: string): Any;
 	install(pending: SwitchPending, forced?: ReadonlySet<string>): void;
 	ledger(rec: Record<string, unknown>): void;
+}
+
+/** Below summaryThreshold a switch compacts only when its first-request savings exceed Q, the expected extra recovery cost
+ *  of compacting versus holding: Q = ΔR × (r·A + w·F + o·U), priced on the target at the compacted size A.
+ *  ΔR = extra recovery requests (a zip_recall, or a reread of a file read before the window, and the request that
+ *  consumes it) in the 20 requests after a compaction, versus a same-session window of similar size with no compaction.
+ *  Measured on 80 matched 150-400K pairs: mean 0.34, upper 90% bound 0.75 (used). F, U = mean fresh input and output
+ *  tokens of a request after a read or recall (5,481 requests). Covers recall, reread and rework the model notices;
+ *  silent forgetting is not in ΔR. switch_quality records tune it (PI_ZIP_SWITCH_RECOVERY_REQUESTS overrides ΔR). */
+export const RECOVERY_REQUESTS = 0.75;
+export const RECOVERY_FRESH_TOKENS = 9_000;
+export const RECOVERY_OUTPUT_TOKENS = 800;
+const recoveryRequests = () => Math.max(0, envInt("SWITCH_RECOVERY_REQUESTS", RECOVERY_REQUESTS));
+
+/** Opt-in for Model S below summaryThreshold (cut computation, wait, pre-warm). Off: switches compact early only at or
+ *  above summaryThreshold, the same gate turn_end uses. */
+export const switchBelowThreshold = (): boolean => envInt("SWITCH_BELOW_THRESHOLD", 0) > 0;
+
+/** Approximate chars/4-to-token scale per model family, for economic switch sizing when the target has no direct usage
+ *  yet. Rough: cross-family predictions carry ~15% mean error (e.g. Gemini to Claude predicts 1.32x, logs show ~1.18x).
+ *  Never replaces calibrate()'s C0=1.5 room-safety bound, and never prices a different summary writer (that stays C0). */
+const FAMILY_C: Record<string, number> = { anthropic: 1.45, google: 1.1, openai: 0.9, deepseek: 0.95 };
+const familyC = (key: string) => FAMILY_C[modelFamily(key) ?? ""] ?? 1;
+
+export type EconCalSource = "usage" | "same-tokenizer" | "family-ratio" | "family-default";
+export interface EconScale { scale: Scale; calSource: EconCalSource }
+
+/** Economic scale for Model S: keeps direct usage and same-tokenizer transfers, transfers across families via the
+ *  prior model's calibrated density and family ratio, and avoids safety C0=1.5 inflation. */
+export function economicScale(scale: Scale, targetKey: string, prevKey?: string, prevScale?: Scale | null): EconScale {
+	if (scale.source === "usage") return { scale, calSource: "usage" };
+	if (scale.oSource === "model") return { scale, calSource: "same-tokenizer" };
+	if (prevKey && prevScale?.source === "usage") {
+		const c = clamp(prevScale.c * (familyC(targetKey) / familyC(prevKey)), C_MIN, C_MAX);
+		const O = prevScale.oSource !== "default" && prevScale.c > 0 ? c * (prevScale.O / prevScale.c) : scale.O * (c / Math.max(scale.c, C_MIN));
+		return { scale: { ...scale, O, c }, calSource: "family-ratio" };
+	}
+	const c = familyC(targetKey);
+	return { scale: { ...scale, O: scale.O * (c / Math.max(scale.c, C_MIN)), c }, calSource: "family-default" };
+}
+
+/** A running producer on the same head can be reused at a cold switch when its cut is at or shallower than the
+ *  planned cut bound and still removes at least twice its planned summary size (matches plan-fork's READY rule). */
+export function compatibleRunningCut(p: PlanResult, bgKey: string | undefined): { key: string; prefixTokens: number; summaryTokens: number } | null {
+	if (!bgKey || p.cutIdx === null) return null;
+	if (bgKey === p.firstKeptEntryId) return { key: bgKey, prefixTokens: p.prefixTokens, summaryTokens: p.summaryTokensPlanned };
+	const idx = p.blocks.findIndex((b) => b.entryId === bgKey);
+	const minCut = p.blocks[0]?.kind === "summary" ? 2 : 1;
+	if (idx < minCut || idx > p.cutIdx) return null;
+	let prefixTokens = 0;
+	for (let i = 0; i < idx; i++) prefixTokens += p.blocks[i].tokens;
+	const prevSum = p.blocks[0]?.kind === "summary" ? p.blocks[0].tokens : 0;
+	const c = p.scale.c;
+	const summaryTokens = Math.max(clamp(SUMMARY_RATIO * c * prefixTokens, SUMMARY_FLOOR, SUMMARY_CAP), c * prevSum) / c;
+	return prefixTokens >= 2 * summaryTokens ? { key: bgKey, prefixTokens, summaryTokens } : null;
+}
+
+/** A quick A → B → A can still read A's old prefix. Charge the overlap above the common system/tools prefix, even if
+ *  intervening edits might have invalidated it. A compaction breaks that overlap. */
+function recentPrefix(branch: Any[], model: string, since: number, before: number, O: number): number {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i], m = e.message;
+		if (e.type === "compaction") break;
+		if (m?.role !== "assistant" || modelKey(m) !== model || !m.usage || m.stopReason === "error" || m.stopReason === "aborted") continue;
+		if ((m.timestamp ?? Date.parse(e.timestamp)) < since) break;
+		const u = m.usage, prompt = (u.input ?? 0) + (u.cacheWrite ?? 0) + (u.cacheRead ?? 0);
+		if (prompt > 0) return Math.max(0, Math.min(prompt, before) - O);
+	}
+	return 0;
+}
+
+/** Pi charges the highest threshold strictly below the prompt size, not a marginal rate on just the excess. */
+function rates(model: Any, tokens: number) {
+	const cost = model?.cost;
+	let tier;
+	for (const t of cost?.tiers ?? []) if (tokens > t.inputTokensAbove && t.inputTokensAbove > (tier?.inputTokensAbove ?? -1)) tier = t;
+	return tier ?? cost ?? {};
+}
+
+/** Model S, first request only. D is incremental to folds; neither future reads nor a second write are guaranteed. */
+export function switchValue(o: PlanOpts, p: PlanResult, branch: Any[], since: number, econ?: EconScale, cut?: { prefixTokens: number; summaryTokens: number }) {
+	const pr = o.law?.pr;
+	const sc = econ?.scale ?? p.scale;
+	const write = (cost: Any) => pr?.cls === "automatic" || !cost.cacheWrite ? cost.input : pr?.w === 2 ? 2 * cost.input : cost.cacheWrite;
+	const estAfterFolds = Math.max(0, (p.ctxAfterFolds - p.scale.O) / Math.max(p.scale.c, C_MIN));
+	const before = econ ? sc.O + sc.c * estAfterFolds : p.ctxAfterFolds;
+	const prefix = cut?.prefixTokens ?? p.prefixTokens, summary = cut?.summaryTokens ?? p.summaryTokensPlanned;
+	const after = Math.max(0, before - sc.c * (prefix - summary));
+	const hold = rates(o.model, before), compact = rates(o.model, after);
+	const w = write(hold), r = hold.cacheRead ?? 0;
+	const overlap = recentPrefix(branch, modelKey(o.model), since, before, sc.O);
+	const grossUsd = (w * before - write(compact) * after - Math.max(0, w - r) * overlap) / 1e6;
+	const recoveryRequestUsd = ((compact.cacheRead ?? 0) * after + (write(compact) ?? 0) * RECOVERY_FRESH_TOKENS + (compact.output ?? 0) * RECOVERY_OUTPUT_TOKENS) / 1e6;
+	const dR = recoveryRequests();
+	// If the switch holds and turn_end applies this cut later, that request rewrites the compacted view; the fixed prefix O
+	// (system prompt, tools) is unchanged and reads from the cache. Compacting now also saves that second write (logged only:
+	// with rC·A <= rH·B, rC <= wC and O <= A, any positive gain already makes compacting now cheaper, proofs T12_ii).
+	const doubleWriteUsd = Math.max(0, write(compact) - (compact.cacheRead ?? 0)) * Math.max(0, after - sc.O) / 1e6;
+	return { calSource: econ?.calSource ?? p.scale.source, before: Math.round(before), after: Math.round(after), overlap: Math.round(overlap),
+		fixedPrefix: Math.round(sc.O), writePerM: w, readPerM: r, compactWritePerM: write(compact), compactReadPerM: compact.cacheRead ?? 0,
+		grossUsd, doubleWriteUsd, recoveryRequests: dR, recoveryRequestUsd, qUsd: dR * recoveryRequestUsd };
+}
+
+/** Requests a hold would run before turn_end applies this same cut, if it does within `max` (else null). Audit only: no
+ *  decision reads it. It replays turn_end's application test, guardTerms (core.ts decideEdits sets application), as that
+ *  turn_end would see it after request k on the target: a warm cache (P = 1), k requests of growth on both views, the summary
+ *  ready (no call), and the rent a skipped warm turn_end adds (D each) since the cold first request reset it, (k - 1)·D.
+ *  Below the room, request k fires iff (w - r)·A_k <= r·k·D, or 2·max(g, 1)·(w - r)·A_k <= r·D² and
+ *  (w - r)·A_k <= 10·r·k·D, with A_k = A + k·g (proofs T12_iii). Optimistic: an applied fold resets the rent, so the real
+ *  turn_end can come later or not at all. */
+export function turnEndWithin(o: PlanOpts, p: PlanResult, cut?: { prefixTokens: number; summaryTokens: number }, max = 20): number | null {
+	const law = o.law;
+	if (!law || p.cutIdx === null) return null;
+	const g = Math.max(0, law.g);
+	const prefix = cut?.prefixTokens ?? p.prefixTokens, summary = cut?.summaryTokens ?? p.summaryTokensPlanned;
+	const A = p.ctxAfterFolds - p.scale.c * (prefix - summary), D = p.ctxTokens - A;
+	if (!(D > 0)) return null;
+	const room = compactionRoom(o.model, o.reserve);
+	for (let k = 1; k <= max; k++)
+		if (guardTerms(p.ctxTokens + k * g, A + k * g, 1, room, law.pr, law.g, (k - 1) * D, o.keep).ok) return k;
+	return null;
+}
+
+/** Only a new producer pays this. Price unfolded input on the writer and reserve output including reasoning. */
+export function switchWriterUsd(p: PlanResult, writer: Any, target: Any, econ?: EconScale): number {
+	if (!writer?.cost) return Infinity;
+	const c = modelKey(writer) === modelKey(target) ? (econ?.scale.c ?? p.scale.c) : C0; // conservative: overstating the writer's cost only holds
+	const raw = p.blocks.slice(0, p.cutIdx!).reduce((n, b) => n + (b.raw && !(b.edited && !b.ours) ? tokensOf(b.raw) : b.tokens), 0);
+	const out = Math.min(NARRATIVE_CALL_MAX, writer.maxTokens > 0 ? writer.maxTokens : Infinity);
+	const prompt = Math.min(c * raw, writer.contextWindow > out ? writer.contextWindow - out : Infinity);
+	const { input, output } = rates(writer, prompt);
+	if (!(input >= 0 && output >= 0)) return Infinity;
+	const merge = summaryV2() ? p.mergeWork : undefined;
+	return (input * (prompt + (merge?.inputTokens ?? 0)) + output * (out + (merge?.outputTokens ?? 0))) / 1e6;
+}
+
+/** A budget for additional user-visible delay, never a deadline on the producer itself. */
+export function switchWaitMs(gainUsd: number): number {
+	if (!(gainUsd > 0 && Number.isFinite(gainUsd))) return 0;
+	return Math.max(0, Math.floor(Math.min(envInt("SWITCH_WAIT_MS", 180_000), gainUsd * envInt("SWITCH_MS_PER_USD", Infinity))));
 }
 
 /** The fewest biggest outputs kept after `p`'s cut whose folds lower the view by `excess` real tokens. */

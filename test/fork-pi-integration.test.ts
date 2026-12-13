@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { collapseSystemMessages, getCurrentSystemMessage, normalizeContext, resolveTranscript } from "@earendil-works/pi-ai";
 import { buildBlocks, calibrate, collapseSystem, editAllowed, UNIT, wireTokensOf } from "../src/plan.ts";
 import { planContext } from "../src/plan-fork.ts";
+import { compatibleRunningCut } from "../src/model-switch.ts";
+const modelKeyOf = (m: Any) => `${m.provider}/${m.id}`;
 import { decideRun, decideTurnEnd, planOpts, rentOf, unusedOf } from "../src/core.ts";
 import { lawPrices, loadStats, record } from "../src/learn.ts";
 import { type Any, narrativeReply } from "./helpers.ts";
@@ -352,7 +354,8 @@ const assertIntegrationChecks = () => {
 	}
 };
 const saved: Record<string, string | undefined> = {};
-const ENV = { PI_ZIP_COLD_CAP: "3000", PI_ZIP_TTL_SECS: "300", PI_ZIP_IDLE_DOOR: "", PI_ZIP_SUMMARY_AT: "0" }; // lifecycle fixtures exercise cuts directly; pressure threshold has dedicated tests
+const ENV = { PI_ZIP_COLD_CAP: "3000", PI_ZIP_TTL_SECS: "300", PI_ZIP_IDLE_DOOR: "", PI_ZIP_SUMMARY_AT: "0",
+	PI_ZIP_SWITCH_WAIT_MS: "2000", PI_ZIP_SWITCH_MS_PER_USD: "", PI_ZIP_SUMMARY_MODEL: "", PI_ZIP_SWITCH_BELOW_THRESHOLD: "", PI_ZIP_SWITCH_RECOVERY_REQUESTS: "" }; // lifecycle fixtures exercise cuts directly; pressure threshold has dedicated tests
 beforeEach(() => { for (const [k, v] of Object.entries(ENV)) { saved[k] = process.env[k]; process.env[k] = v; } });
 afterEach(() => {
 	try { assertIntegrationChecks(); }
@@ -861,24 +864,24 @@ describe("model-switch checkpoints through Pi hooks", () => {
 		} finally { await r.shutdown(); }
 	});
 
+	const neon: Any = { ...MODEL, provider: "google", id: "neon", contextWindow: 1_000_000 };
+	const opus: Any = { ...MODEL, provider: "anthropic", id: "opus", contextWindow: 1_000_000 };
+	const switchedHistory = (sm: SessionManager) => {
+		// The same view is below 400K on Neon but above it on Opus. Neither model needs room rescue.
+		sm.appendMessage(user("early opus turn"));
+		sm.appendMessage({ ...asst([{ type: "text", text: "alpha ".repeat(40_000) }]), provider: opus.provider, model: opus.id,
+			usage: { ...usage, input: 100, cacheWrite: 96_000, totalTokens: 96_100 } });
+		for (let i = 1; i <= 4; i++) {
+			sm.appendMessage(user(`neon turn ${i}`));
+			const text = i <= 2 ? "beta ".repeat(85_000) : `short neon reply ${i}`;
+			const ctx = i <= 2 ? 170_000 * i : 350_000;
+			sm.appendMessage({ ...asst([{ type: "text", text }]), provider: neon.provider, model: neon.id,
+				usage: { ...usage, input: 1000, cacheRead: ctx - 1000, totalTokens: ctx } });
+		}
+	};
 	test("idle model_select (set) into a 1M model with denser tokenization starts summary immediately before the next prompt", async () => {
 		defaults();
-		const neon: Any = { ...MODEL, provider: "google", id: "neon", contextWindow: 1_000_000 };
-		const opus: Any = { ...MODEL, provider: "anthropic", id: "opus", contextWindow: 1_000_000 };
-		const r = await rig((sm: SessionManager) => {
-			// Earlier Opus turn calibrates Opus's tokenizer scale (~1.6x chars/4), then Neon turns stay below 400K on Neon (~320K)
-			// while exceeding 400K (~480K) in Opus's token scale, still well inside Opus's 1M compaction room (~975K).
-			sm.appendMessage(user("early opus turn"));
-			sm.appendMessage({ ...asst([{ type: "text", text: "alpha ".repeat(40_000) }]), provider: opus.provider, model: opus.id,
-				usage: { ...usage, input: 100, cacheWrite: 96_000, totalTokens: 96_100 } });
-			for (let i = 1; i <= 4; i++) {
-				sm.appendMessage(user(`neon turn ${i}`));
-				const text = i <= 2 ? "beta ".repeat(85_000) : `short neon reply ${i}`;
-				const ctx = i <= 2 ? 170_000 * i : 350_000;
-				sm.appendMessage({ ...asst([{ type: "text", text }]), provider: neon.provider, model: neon.id,
-					usage: { ...usage, input: 1000, cacheRead: ctx - 1000, totalTokens: ctx } });
-			}
-		}, { model: neon, tui: true, native: true });
+		const r = await rig(switchedHistory, { model: neon, tui: true, native: true });
 		try {
 			await r.request();
 			await r.settle(); // settled on Neon (~350K < 400K threshold): no summary started
@@ -900,6 +903,289 @@ describe("model-switch checkpoints through Pi hooks", () => {
 			expect(sent.some((m: Any) => m.role === "compactionSummary")).toBe(true);
 			expect(r.narrativeCalls).toHaveLength(1);
 		} finally { await r.shutdown(); }
+	});
+
+	for (const mode of ["running", "ready", "missing", "family-ratio", "stale", "partial", "expensive", "zero-price", "timeout", "latency", "interrupted"] as const)
+	test(`cold switch with room: ${mode} producer before the first paid request`, async () => {
+		defaults();
+		process.env.PI_ZIP_IDLE_DOOR = "0";
+		const r = await rig(switchedHistory, { model: neon, tui: true, native: true });
+		const records: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+		r.zip.ledger = (rec: Any) => { records.push(rec); ledger(rec); };
+		const zero = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+		const target = mode === "missing" || mode === "ready" ? { ...opus, cost: zero }
+			: mode === "family-ratio" ? { ...opus, provider: "other", id: "unseen" } : opus;
+		let release!: () => void;
+		const block = new Promise<void>(resolve => { release = resolve; });
+		try {
+			await r.request();
+			await r.settle();
+			process.env.PI_ZIP_SUMMARY_MODEL = "s/writer:high";
+			const registry = r.runner.createContext().modelRegistry as Any, complete = registry.complete;
+			const calls: string[] = [];
+			const writer = { ...MODEL, provider: "s", id: "writer", cost: { input: 0.1, output: 1, cacheWrite: 100 } };
+			registry.getAvailable = () => [writer];
+			// Model snapshots can differ from the registry in either direction, including on OAuth.
+			registry.isUsingOAuth = () => true;
+			registry.find = (provider: string, id: string) => {
+				if (provider === opus.provider && id === opus.id) return mode === "zero-price" ? { ...opus, cost: zero } : opus;
+				if (provider === "s" && id === "writer" && mode === "expensive") return { ...writer, cost: { ...writer.cost, input: 100 } };
+			};
+			registry.complete = async (m: Any, c: Any) => {
+				calls.push(m.id);
+				await block;
+				if (mode === "stale") return { stopReason: "length", content: [], usage: {} };
+				if (mode === "partial") return { stopReason: "length", content: [{ type: "text", text: "---OPEN---\nADD i1: keep this\n---DECISIONS---\nADD i2: cut" }], usage: {} };
+				return complete(m, c);
+			};
+			const running = ["running", "ready", "timeout", "stale", "partial", "interrupted"].includes(mode);
+			if (mode === "latency") r.sm.appendCustomEntry("pi-zip/summary", { key: "older", head: "past", cut: { writer: "s/writer", llmOk: true, ms: 5000 } });
+			if (mode === "timeout") process.env.PI_ZIP_SWITCH_WAIT_MS = "20";
+			r.setModel(target);
+			await r.runner.emit({ type: "model_select", model: target, previousModel: neon, source: running ? "set" : "restore" });
+			expect(!!r.zip.bg).toBe(running);
+			if (mode === "ready") {
+				process.env.PI_ZIP_SWITCH_WAIT_MS = "0";
+				release();
+				await r.zip.bg.promise;
+			}
+			const working = r.zip.working.bind(r.zip);
+			r.zip.working = (ctx: Any, text: string, promise: Promise<unknown>) => {
+				if (mode === "interrupted") r.zip.modelSelect(neon);
+				else if (mode !== "timeout") release();
+				return working(ctx, text, promise);
+			};
+			await r.prompt("switch now");
+			const decisions = records.filter(x => x.type === "switch_eval");
+			// Above summaryThreshold, even stale/partial fallbacks apply before request #1 (otherwise turn_end applies them on warm cache -> double-write),
+			// and an unseen model transfers calibration via family-ratio instead of blocking as uncalibrated.
+			if (["missing", "running", "ready", "family-ratio", "stale", "partial"].includes(mode)) {
+				expect(decisions.map(x => x.action)).toEqual(mode === "ready" ? ["apply"] : ["recheck", "apply"]);
+				expect(decisions[0].extraWriterUsd === 0).toBe(running);
+				expect(decisions[0].gainUsd).toBeGreaterThan(0);
+				if (mode === "family-ratio") expect(decisions[0].calSource).toBe("family-ratio");
+				// Most of this view is cut (D ≫ A): turn_end would apply the same summary right after request 1 if the switch held.
+				expect(decisions.at(-1)?.turnEndWithin).toBe(1);
+				expect(r.compactions, "switch compacts before paying for the original prefix").toHaveLength(1);
+				sendPrompt(r.sm, "switch now");
+				const sent = await r.request();
+				expect(sent.some(m => m.role === "compactionSummary")).toBe(true);
+				// The original prefix must not be sent verbatim. A fallback summary may quote excerpts of it, so only non-summary messages are checked.
+				expect(JSON.stringify(sent.filter(m => m.role !== "compactionSummary"))).not.toContain("beta ".repeat(100));
+				expect(calls).toEqual(["writer"]);
+			} else {
+				const reason = { expensive: "no-gain", "zero-price": "zero-price", timeout: "timeout", latency: "latency", interrupted: "interrupted" }[mode];
+				expect(decisions.at(-1)?.reason).toBe(reason);
+				expect(r.compactCalls.n).toBe(0);
+				expect(calls).toEqual(running ? ["writer"] : []);
+				if (mode === "timeout" || mode === "interrupted") {
+					const bg = r.zip.bg;
+					expect(bg?.aborted).toBe(false);
+					release();
+					expect((await bg.promise).llmOk).toBe(true);
+					expect(r.compactCalls.n).toBe(0);
+				}
+			}
+		} finally { release(); await r.shutdown(); }
+	});
+
+	// Above the threshold, but the protected tail is most of the view and the session grows fast (~6.7K a request): turn_end
+	// would not apply this cut within 20 held requests (its rent route needs about 28). This is the old rule's weak case, kept on
+	// purpose: a READY summary with a positive first-request gain still applies now, stale included, and the decision logs
+	// `turnEndWithin: null` so the logs show how often it happens.
+	for (const mode of ["stale", "current"] as const)
+	test(`cold switch above summaryThreshold that turn_end would not apply soon: a ${mode} READY summary applies, logged turnEndWithin null`, async () => {
+		defaults();
+		process.env.PI_ZIP_IDLE_DOOR = "0";
+		const tailHeavy = (sm: SessionManager) => {
+			sm.appendMessage(user("early opus turn"));
+			sm.appendMessage({ ...asst([{ type: "text", text: "alpha ".repeat(40_000) }]), provider: opus.provider, model: opus.id,
+				usage: { ...usage, input: 100, cacheWrite: 96_000, totalTokens: 96_100 } });
+			const sizes = [100_000, 105_000, 110_000, 150_000]; // below 400K on Neon, above it on Opus
+			for (let i = 1; i <= 4; i++) {
+				sm.appendMessage(user(`neon turn ${i}`));
+				// Only the last turn before the prompt is protected (kept): put most of the view there.
+				const text = i === 1 ? "beta ".repeat(85_000) : i === 4 ? "gamma ".repeat(140_000) : `short neon reply ${i}`;
+				sm.appendMessage({ ...asst([{ type: "text", text }]), provider: neon.provider, model: neon.id,
+					usage: { ...usage, input: 1000, cacheRead: sizes[i - 1] - 1000, totalTokens: sizes[i - 1] } });
+			}
+		};
+		const r = await rig(tailHeavy, { model: neon, tui: true, native: true });
+		const records: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+		r.zip.ledger = (rec: Any) => { records.push(rec); ledger(rec); };
+		let release!: () => void;
+		const block = new Promise<void>(resolve => { release = resolve; });
+		try {
+			await r.request();
+			await r.settle();
+			process.env.PI_ZIP_SUMMARY_MODEL = "s/writer:high";
+			const registry = r.runner.createContext().modelRegistry as Any, complete = registry.complete;
+			const writer = { ...MODEL, provider: "s", id: "writer", cost: { input: 0.1, output: 1, cacheWrite: 100 } };
+			registry.getAvailable = () => [writer];
+			registry.find = (provider: string, id: string) => provider === opus.provider && id === opus.id ? opus : undefined;
+			registry.complete = async (m: Any, c: Any) => {
+				await block;
+				return mode === "stale" ? { stopReason: "length", content: [], usage: {} } : complete(m, c);
+			};
+			r.setModel(opus);
+			await r.runner.emit({ type: "model_select", model: opus, previousModel: neon, source: "set" });
+			expect(!!r.zip.bg).toBe(true);
+			const working = r.zip.working.bind(r.zip);
+			r.zip.working = (ctx: Any, text: string, promise: Promise<unknown>) => { release(); return working(ctx, text, promise); };
+			await r.prompt("switch now");
+			const decisions = records.filter(x => x.type === "switch_eval");
+			const last = decisions.at(-1);
+			expect(last).toMatchObject({ aboveThreshold: true, minGainUsd: 0, action: "apply", reason: "positive-gain", digest: mode });
+			expect(last.turnEndWithin, "turn_end would not apply it within 20 held requests").toBeNull();
+			expect(last.gainUsd).toBeGreaterThan(0);
+			expect(decisions.map(x => x.action)).toEqual(["recheck", "apply"]);
+			expect(r.compactions).toHaveLength(1);
+		} finally { release(); await r.shutdown(); }
+	});
+
+	for (const mode of ["flag-off", "apply", "prewarm", "stale", "below-q", "shallower-running", "race"] as const)
+	test(`cold switch below summaryThreshold (Model S): ${mode}`, async () => {
+		defaults();
+		process.env.PI_ZIP_IDLE_DOOR = "0";
+		if (mode !== "flag-off") process.env.PI_ZIP_SWITCH_BELOW_THRESHOLD = "1";
+		// ~220K on Opus, below the 400K summaryThreshold.
+		const subHistory = (sm: SessionManager) => {
+			sm.appendMessage(user("early opus turn"));
+			sm.appendMessage({ ...asst([{ type: "text", text: "alpha ".repeat(20_000) }]), provider: opus.provider, model: opus.id,
+				usage: { ...usage, input: 100, cacheWrite: 48_000, totalTokens: 48_100 } });
+			for (let i = 1; i <= 4; i++) {
+				sm.appendMessage(user(`neon turn ${i}`));
+				const text = i <= 2 ? "beta ".repeat(35_000) : `short neon reply ${i}`;
+				const ctx = i <= 2 ? 75_000 * i : 160_000;
+				sm.appendMessage({ ...asst([{ type: "text", text }]), provider: neon.provider, model: neon.id,
+					usage: { ...usage, input: 1000, cacheRead: ctx - 1000, totalTokens: ctx } });
+			}
+		};
+		const r = await rig(subHistory, { model: neon, tui: true, native: true });
+		const records: Any[] = [], ledger = r.zip.ledger.bind(r.zip);
+		r.zip.ledger = (rec: Any) => { records.push(rec); ledger(rec); };
+		// below-q: the measured recovery delta raised until Q exceeds the first-request savings.
+		if (mode === "below-q") process.env.PI_ZIP_SWITCH_RECOVERY_REQUESTS = "1000";
+		const target = opus;
+		let release!: () => void, shut = false;
+		const block = new Promise<void>(resolve => { release = resolve; });
+		// The planner's real cut for the switch, from the real projection and options (not hand-built blocks).
+		const realPlan = () => {
+			const ctx = r.runner.createContext(), entries = r.sm.buildSessionProjection().entries;
+			const { o } = r.zip.opts(ctx, true, entries, 0, true, undefined, false, []);
+			o.switchSummary = true;
+			const p = planContext(entries, o);
+			expect(p?.cutIdx, "the real plan proposes a cut below the threshold").toBeGreaterThan(0);
+			return { ctx, p: p! };
+		};
+		try {
+			await r.request();
+			await r.settle();
+			process.env.PI_ZIP_SUMMARY_MODEL = "s/writer:high";
+			const registry = r.runner.createContext().modelRegistry as Any, complete = registry.complete;
+			const calls: string[] = [];
+			const writer = { ...MODEL, provider: "s", id: "writer", cost: { input: 0.1, output: 1, cacheWrite: 100 } };
+			let inject = false;
+			registry.getAvailable = () => {
+				// race: a producer for the same cut starts while the wait resolves its writer.
+				if (inject) { inject = false; const { ctx, p } = realPlan(); expect(r.zip.startBg(p, ctx)).toBe(true); }
+				return [writer];
+			};
+			registry.find = (provider: string, id: string) => provider === target.provider && id === target.id ? target : undefined;
+			registry.complete = async (m: Any, c: Any) => {
+				calls.push(m.id);
+				await block;
+				if (mode === "stale") return { stopReason: "length", content: [], usage: {} };
+				return complete(m, c);
+			};
+			r.setModel(target);
+			let shallowKey: string | null = null;
+			if (mode === "shallower-running") {
+				// A running producer one user turn shallower than the planner's cut, on the real blocks.
+				const { ctx, p } = realPlan();
+				const idx = p.blocks.findLastIndex((b: Any, i: number) => i < p.cutIdx! && b.kind === "user" && b.entryId && compatibleRunningCut(p, b.entryId));
+				expect(idx).toBeGreaterThan(0);
+				const shallow = compatibleRunningCut(p, p.blocks[idx].entryId!)!;
+				shallowKey = shallow.key;
+				const sp = { ...p, cutIdx: idx, firstKeptEntryId: shallow.key, prefixTokens: shallow.prefixTokens, summaryTokensPlanned: shallow.summaryTokens };
+				expect(r.zip.startBg(sp, ctx)).toBe(true);
+				expect(r.zip.bg?.key).toBe(shallowKey);
+				expect(shallowKey).not.toBe(p.firstKeptEntryId);
+			} else {
+				const source = mode === "prewarm" || mode === "flag-off" ? "set" : "restore";
+				await r.runner.emit({ type: "model_select", model: target, previousModel: neon, source });
+				await new Promise((res) => setTimeout(res, 20)); // let an async pre-warm start if it would
+				expect(!!r.zip.bg).toBe(mode === "prewarm");
+				expect(r.compactCalls.n).toBe(0); // pre-warm never mutates the branch while idle
+				expect(records.some(x => x.type === "switch_prewarm")).toBe(mode === "prewarm");
+			}
+			if (mode === "race") inject = true;
+			const working = r.zip.working.bind(r.zip);
+			r.zip.working = (ctx: Any, text: string, promise: Promise<unknown>) => {
+				release();
+				return working(ctx, text, promise);
+			};
+			await r.prompt("switch sub-400k");
+			const decisions = records.filter(x => x.type === "switch_eval");
+			if (mode === "apply" || mode === "prewarm" || mode === "shallower-running" || mode === "race") {
+				expect(decisions.map(x => x.action)).toEqual(["recheck", "apply"]);
+				expect(decisions[0].aboveThreshold).toBe(false);
+				// Q = ΔR × (r·A + w·F + o·U) on the target at the compacted size, not a fixed margin.
+				const d = decisions[0], q = 0.75 * (opus.cost.cacheRead * d.after + opus.cost.cacheWrite * 9000 + opus.cost.output * 800) / 1e6;
+				expect(d.recoveryRequests).toBe(0.75);
+				expect(d.qUsd).toBeCloseTo(q, 6); // d.after is rounded to whole tokens
+				expect(d.minGainUsd).toBe(d.qUsd);
+				expect(d.gainUsd).toBeGreaterThan(d.qUsd);
+				expect(decisions[0].extraWriterUsd === 0).toBe(mode !== "apply");
+				expect(decisions[0].adopted === true).toBe(mode === "race");
+				if (shallowKey) expect(decisions[0].key).toBe(shallowKey);
+				expect(r.compactions).toHaveLength(1);
+				expect(calls, "exactly one writer call, never a second producer").toEqual(["writer"]);
+				sendPrompt(r.sm, "switch sub-400k");
+				const sent = await r.request();
+				expect(sent.some(m => m.role === "compactionSummary")).toBe(true);
+				const kept = JSON.stringify(sent.filter(m => m.role !== "compactionSummary"));
+				expect(kept).not.toContain("alpha ".repeat(100));
+				expect(kept).not.toContain('"neon turn 1"');
+				// The shallower cut keeps neon turn 2 (and its long reply) verbatim; the planner's own cut removes it.
+				expect(kept.includes('"neon turn 2"')).toBe(mode === "shallower-running");
+				expect(kept.includes("beta ".repeat(100))).toBe(mode === "shallower-running");
+			} else if (mode === "stale") {
+				// Below the threshold a stale fallback is held: turn_end will not apply it either, so verbatim history stays.
+				expect(decisions.at(-1)?.reason).toBe("stale-digest");
+				expect(r.compactCalls.n).toBe(0);
+			} else {
+				// flag-off: no cut, wait or pre-warm below the threshold; below-q: savings do not clear Q.
+				expect(decisions.at(-1)?.action).toBe("hold");
+				if (mode === "below-q") {
+					expect(decisions.at(-1)?.reason).toBe("no-gain");
+					expect(decisions.at(-1)?.qUsd).toBeGreaterThan(decisions.at(-1)?.grossUsd);
+				}
+				expect(r.compactCalls.n).toBe(0);
+				expect(calls).toEqual([]);
+			}
+			// Every final decision, compact or hold, is followed for tuning Q and anchored for offline replay.
+			const applied = ["apply", "prewarm", "shallower-running", "race"].includes(mode);
+			const w = r.zip.quality;
+			expect(w?.rec).toMatchObject({ decision: applied ? "apply" : "hold", model: modelKeyOf(opus), belowOptIn: mode !== "flag-off" });
+			expect(typeof w.rec.headEntryId).toBe("string");
+			expect(w.compacted).toBe(applied);
+			if (mode === "apply") {
+				// A reread of a file read before the switch, the request that consumes it, a user correction.
+				w.preRead.add("src/a.ts");
+				const reply = (content: Any[], total: number) => ({ ...asst(content), provider: opus.provider, model: opus.id, usage: { ...usage, cost: { total } } });
+				r.zip.messageEnd(reply([{ type: "toolCall", id: "t1", name: "read", arguments: { path: "src/a.ts" } }], 0.01));
+				r.zip.messageEnd(user("sai rồi, đã nói dùng registry"));
+				r.zip.messageEnd(reply([{ type: "text", text: "ok" }], 0.1));
+				r.zip.messageEnd(reply([{ type: "toolCall", id: "t2", name: "read", arguments: { path: "src/a.ts" } }], 0.01)); // already reread: not counted again
+			}
+			await r.shutdown();
+			shut = true;
+			const quality = records.filter(x => x.type === "switch_quality");
+			expect(quality).toHaveLength(1);
+			expect(quality[0]).toMatchObject({ ended: "shutdown", decision: applied ? "apply" : "hold", compacted: applied });
+			if (mode === "apply") expect(quality[0]).toMatchObject({ window: 3, rereads: 1, recoveryRequests: 1, recoveryUsd: 0.1, totalUsd: 0.12, corrections: 1, cutKey: decisions[0].key });
+		} finally { release(); if (!shut) await r.shutdown(); }
 	});
 
 	test("idle model_select debounces cycling and never starts on restore", async () => {
