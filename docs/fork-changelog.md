@@ -4,6 +4,9 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- Format v3 always keeps the session's first user request (R1) verbatim and whole. It is never folded as go-ahead only, digested
+  by the recent window or the hard room, or shortened to an excerpt, and it does not take one of the recent-request slots. A
+  summary written before this change that digested R1 gets it back from the raw branch at the next compaction.
 - On a cold model switch with room left, Model S compacts before the first request on the new model when that is
   cheaper, priced on Pi's registry rates for the exact target and summary writer (`zero-price` gives no incentive). Before,
   the new model wrote its cache for the whole old view and a summary applied one request later wrote it again. A compatible

@@ -185,8 +185,9 @@ The narrative call emits delta operations only: `ADD`, `EDIT`, `MOVE`, and `DROP
 Code retains any item not named in the model response.
 Intent quotes link directly to digest items (`about i37`).
 Evidence includes only items selected by the model or named in the digest.
-The newest substantive requests remain verbatim.
-Older requests become digested ranges once verified in the raw branch.
+The first user request (R1) and the newest substantive requests remain verbatim.
+R1 is never folded, digested or excerpted; an older summary that digested it gets it back from the raw branch.
+Other older requests become digested ranges once verified in the raw branch.
 Short go-ahead requests fold into compact ranges based on model judgment.
 Summaries exceeding target room emit a minimal summary and log `overRoom`.
 Format v3 never fails with `request-budget-overflow`.

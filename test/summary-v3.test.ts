@@ -62,11 +62,12 @@ test("the room decides how many older requests stay verbatim (at least `recent`)
 	const one = buildSummaryV3({ prefix: buildBlocks(first), branch, acknowledgements: [h("u2")], recent: 2, targetTokens: 1 });
 	expect(shape(parseSummaryV3(one.text)!.rows)).toEqual(["R1", "R2 ack", "R3"]);
 	const two = prepareV3({ prefix: buildBlocks(second), previous: one.text, branch, recent: 2 });
-	expect(shape(parseSummaryV3(renderSummaryV3(two, tight).text)!.rows)).toEqual(["R1–R3 digested", "R4", "R5"]);
-	expect(recallRequestsInBranch(branch, "1-3").text).toContain("Use LRU, not LFU");
-	// room for exactly one more request: the newest older one (R3) comes back, R1 does not, and the aged go-ahead joins R1's range
-	const withR3 = renderSummaryV3(two, { soft: Infinity, hard: Infinity }).text.replace(/^- R1 · handle[^\n]*\n {2}> Design the cache\n- R2 go-ahead only[^\n]*\n/m, `- R1–R2 digested (2 requests); zip_recall({ requests: "1-2" }) returns the exact text\n`);
-	expect(withR3).toContain("- R1–R2 digested");
+	// R1 is the first request: it stays verbatim outside the recent window
+	expect(shape(parseSummaryV3(renderSummaryV3(two, tight).text)!.rows)).toEqual(["R1", "R2–R3 digested", "R4", "R5"]);
+	expect(recallRequestsInBranch(branch, "2-3").text).toContain("Use LRU, not LFU");
+	// room for exactly one more request: the newest older one (R3) comes back, and the aged go-ahead R2 becomes a digested range
+	const withR3 = renderSummaryV3(two, { soft: Infinity, hard: Infinity }).text.replace(/^- R2 go-ahead only[^\n]*\n/m, `- R2 digested (1 request); zip_recall({ requests: "2-2" }) returns the exact text\n`);
+	expect(withR3).toContain("  > Design the cache\n- R2 digested (1 request)");
 	const roomy = renderSummaryV3(two, { soft: Math.ceil(withR3.length / 4), hard: Infinity });
 	expect(roomy.text).toBe(withR3);
 	// without the raw branch nothing proves recall, so no request text leaves the summary; the range stays a range
@@ -135,14 +136,14 @@ test("model text and request text that look like structure survive a render/pars
 });
 
 test("intent quotes are checked against the raw branch, so a digested request still supplies the user's exact words", () => {
-	const entries = [message("u1", "user", "Never use regex for classification. Build the gate."), message("a1", "assistant", [{ type: "text", text: "Use regex everywhere" }]), message("u2", "user", "Second step"), message("u3", "user", "Third step")];
+	const entries = [message("u0", "user", "Start the classifier work"), message("u1", "user", "Never use regex for classification. Build the gate."), message("a1", "assistant", [{ type: "text", text: "Use regex everywhere" }]), message("u2", "user", "Second step"), message("u3", "user", "Third step")];
 	const branch = branchOf(entries);
 	const p = prepareV3({
 		prefix: buildBlocks(entries), branch, recent: 1,
 		proposedIntents: [{ quote: "Never use regex for classification", role: "user" }, { quote: "Always use regex", role: "user" }, { quote: "Use regex everywhere", role: "assistant" }],
 	});
-	expect(shape(parseSummaryV3(renderSummaryV3(p, { soft: 1, hard: Infinity }).text)!.rows)).toEqual(["R1–R2 digested", "R3"]);
-	expect(p.state.intents).toEqual([{ requestNumber: 1, handle: h("u1"), quote: "Never use regex for classification" }]);
+	expect(shape(parseSummaryV3(renderSummaryV3(p, { soft: 1, hard: Infinity }).text)!.rows)).toEqual(["R1", "R2–R3 digested", "R4"]);
+	expect(p.state.intents).toEqual([{ requestNumber: 2, handle: h("u1"), quote: "Never use regex for classification" }]);
 	expect([p.stats.quoteAccepted, p.stats.quoteRejected]).toEqual([1, 2]);
 	// no proposal (the reply had no INTENT part, or the call failed): the previous quotes are kept as written
 	const carried = prepareV3({ prefix: buildBlocks([message("u4", "user", "go on")]), previous: renderV3(p.state), branch: [] });
@@ -229,8 +230,8 @@ test("the hard room drops evidence, then digests old resident requests, before i
 		proposedIntents: [{ quote: "Keep the public API stable.", role: "user" }],
 	});
 	expect(prep.state.evidence).toHaveLength(1);
-	// the expected end state: no evidence and R1 digested, everything else as prepared
-	const target = { ...prep.state, evidence: [], rows: [{ range: { first: 1, last: 1, kind: "digested" as const } }, ...prep.state.rows.slice(1)] };
+	// the expected end state: no evidence and R2 digested (R1 is the first request, R3 the newest), everything else as prepared
+	const target = { ...prep.state, evidence: [], rows: [prep.state.rows[0], { range: { first: 2, last: 2, kind: "digested" as const } }, prep.state.rows[2]] };
 	const hard = Math.ceil(renderV3(target).length / 4);
 	const fit = renderSummaryV3(prep, { soft: hard, hard });
 	expect(fit.ok).toBe(true);
@@ -246,6 +247,9 @@ test("the hard room drops evidence, then digests old resident requests, before i
 	expect(none.ok).toBe(false);
 	expect(none.reason).toBe("request-budget-overflow");
 	expect(none.overflow).toEqual({ requiredTokens: Math.ceil(none.text.length / 4), availableTokens: 40 });
+	// nothing fits, and still the first request is whole: neither digested nor shortened to an excerpt
+	expect(parseSummaryV3(none.text)!.rows[0]).toEqual({ request: { number: 1, handle: h("u1"), text: `Goal: ${words(60, "alpha")}` } });
+	expect(none.diagnostics.truncatedRequestCount).toBe(1); // R3, the newest, was shortened instead
 });
 
 test("a v2 previous summary migrates: request numbers and selected evidence carry, and each prose item is kept unless an operation names it", () => {
@@ -276,7 +280,7 @@ test("older readers see a v3 summary: request numbers and the digested count; a 
 	const text = buildSummaryV3({ prefix: buildBlocks(entries), branch: branchOf(entries), recent: 1, targetTokens: 1, ops: adds({ decisions: `Built with make (${h("r-x")}).`, open: "ship" }) }).text;
 	const pp = parseSummary(text);
 	expect(pp.structured).toBe(true);
-	expect(pp.users).toEqual({ items: ["c"], omitted: 2, nums: [3] });
+	expect(pp.users).toEqual({ items: ["a", "c"], omitted: 1, nums: [1, 3] }); // R1 is the first request, R2 digested
 	expect(pp.epochs!.activeState).toBe("ship");
 	const work = estimateMergeWork(text, 300, 1);
 	expect(work.merges).toBe(0);
@@ -319,8 +323,8 @@ test("buildCut v3: one call reads labelled requests; the reply's digest, go-ahea
 	const tight = await buildCut({ ...p, summaryRoomTokens: 0 }, ctx);
 	expect(tight.reason).toBeUndefined();
 	expect((tight.summaryDiagnostics as any).overRoom).toEqual({ requiredTokens: tight.summaryTokens, availableTokens: 0 });
-	// the room steps all ran: the older request was digested, only the newest stays (its text is shorter than an excerpt)
-	expect(shape(parseSummaryV3(tight.text)!.rows)).toEqual(["R1 digested", "R2"]);
+	// the room steps all ran, and no request left: R1 is the first request, R2 the newest (its text is shorter than an excerpt)
+	expect(shape(parseSummaryV3(tight.text)!.rows)).toEqual(["R1", "R2"]);
 });
 
 test("a reply cut short keeps its complete operations only: the cut line and the last operation of the cut section go, an unbacked merge-drop goes", () => {
@@ -440,4 +444,49 @@ test("buildCut v3: a reply cut at the cap updates the sections it finished; the 
 	expect(fs.activity!.endsWith("[user]\nR4")).toBe(true); // this slice is only u3, the newest request
 	expect((failed.summaryDiagnostics as any)).toMatchObject({ digestState: "stale", activity: { prevTokens: Math.ceil(s.activity!.length / 4), requestRefs: 2 } }); // R2 carried, R4 new
 	expect((failed.summaryDiagnostics as any).salvage).toBeUndefined();
+});
+
+test("the first request is always resident with its full text: outside the recent window, never go-ahead, never digested or excerpted", () => {
+	const goal = `Port the billing service to Rust. ${"Keep every public endpoint byte-compatible. ".repeat(12)}`; // 563 chars: over an excerpt
+	const entries = [
+		message("u1", "user", goal),
+		...Array.from({ length: 11 }, (_, i) => message(`u${i + 2}`, "user", `Step ${i + 2}: ${"detail ".repeat(80)}`)), // ~570 chars each
+	];
+	const prefix = buildBlocks(entries), branch = branchOf(entries);
+	// recent 2: R11 and R12 fill the window; R1 stays on top of it; R2..R10 are digested
+	const p = prepareV3({ prefix, branch, recent: 2 });
+	const windowed = renderSummaryV3(p, { soft: 1, hard: Infinity });
+	expect(shape(parseSummaryV3(windowed.text)!.rows)).toEqual(["R1", "R2–R10 digested", "R11", "R12"]);
+	expect(parseSummaryV3(windowed.text)!.rows[0]).toEqual({ request: { number: 1, handle: h("u1"), text: goal } });
+	// the hard room digests every other old request and excerpts the newest before it would touch R1
+	const squeezed = renderSummaryV3(p, { soft: 1, hard: 1 });
+	expect(squeezed.ok).toBe(false);
+	const rows = parseSummaryV3(squeezed.text)!.rows;
+	expect(shape(rows)).toEqual(["R1", "R2–R11 digested", "R12"]);
+	expect(rows[0]).toEqual({ request: { number: 1, handle: h("u1"), text: goal } });
+	expect(squeezed.diagnostics.truncatedRequestCount).toBe(1); // R12
+	expect(squeezed.text).not.toContain("original 563 chars");
+	// a short first request the model judged go-ahead only stays a request; the code keeps judging the others as before
+	const short = [message("u1", "user", "go"), message("u2", "user", "ok"), message("u3", "user", "Now add tests")];
+	const acked = prepareV3({ prefix: buildBlocks(short), branch: branchOf(short), acknowledgements: [h("u1"), h("u2")] });
+	expect(shape(acked.state.rows)).toEqual(["R1", "R2 ack", "R3"]);
+	expect(acked.stats.ackAccepted).toBe(1);
+});
+
+test("a first request an older summary digested comes back from the raw branch with its exact text", () => {
+	const first = [message("u1", "user", "Design the cache"), message("u2", "user", "Use LRU"), message("u3", "user", "Add metrics")];
+	const next = [message("u4", "user", "Profile it")];
+	const branch = branchOf([...first, ...next]);
+	// an older summary (written before R1 was kept) with R1–R2 digested
+	const prep = prepareV3({ prefix: buildBlocks(first), branch });
+	const older = renderV3({ ...prep.state, rows: [{ range: { first: 1, last: 2, kind: "digested" } }, prep.state.rows[2]] });
+	expect(shape(parseSummaryV3(older)!.rows)).toEqual(["R1–R2 digested", "R3"]);
+	const p = prepareV3({ prefix: buildBlocks(next), previous: older, branch });
+	expect(shape(p.state.rows)).toEqual(["R1", "R2 digested", "R3", "R4"]);
+	expect(p.state.rows[0]).toEqual({ request: { number: 1, handle: h("u1"), entryId: "u1", text: "Design the cache" } });
+	// an older go-ahead range covering only R1 comes back the same way
+	const olderAck = renderV3({ ...prep.state, rows: [{ range: { first: 1, last: 1, kind: "ack" } }, ...prep.state.rows.slice(1)] });
+	expect(shape(prepareV3({ prefix: buildBlocks(next), previous: olderAck, branch }).state.rows)).toEqual(["R1", "R2", "R3", "R4"]);
+	// without the raw branch its text is gone from the summary: it stays a range, nothing is invented
+	expect(shape(prepareV3({ prefix: buildBlocks(next), previous: older, branch: [] }).state.rows)).toEqual(["R1–R2 digested", "R3", "R4"]);
 });

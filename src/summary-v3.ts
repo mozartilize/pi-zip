@@ -225,6 +225,13 @@ export interface V3Request {
 	sourceIncomplete?: boolean;
 	emergencyExcerpt?: { originalChars: number };
 }
+/** The first user request of the branch (raw-branch-v2 R1) states what the session is for. It is always resident with its full
+ *  text: never folded as go-ahead only, never digested (by the recent window or the hard room), never shortened to an excerpt, and
+ *  restored from the raw branch when an older summary digested it. It does not count toward the recent window. A very long one can
+ *  push the summary over the hard room; it still stays whole (the summary is then over the room, as a minimal one can be). */
+export const FIRST_REQUEST = 1;
+const pinnedRequest = (r: V3Request) => r.number === FIRST_REQUEST;
+
 /** Inclusive request range that is not resident. "digested": older than the recent window. "ack": go-ahead only, judged by the model. */
 export interface V3Range { first: number; last: number; kind: "digested" | "ack" }
 export type V3Row = { request: V3Request } | { range: V3Range };
@@ -529,7 +536,8 @@ function compactRanges(rows: readonly V3Row[]): V3Row[] {
 }
 
 /** The newest `recent` substantive requests stay resident. Go-ahead-only requests inside that window become "ack" ranges. Every older
- *  row becomes a digested range, except a request that the raw branch cannot return (it stays resident: never trade away its only copy). */
+ *  row becomes a digested range, except the first request (FIRST_REQUEST, outside the window count) and a request that the raw branch
+ *  cannot return (it stays resident: never trade away its only copy). */
 export function windowRows(rows: readonly V3Row[], recent: number, ack: ReadonlySet<string>, recallable: ReadonlyMap<number, string>): V3Row[] {
 	const eligible = (r: V3Request) => r.number > 0 && !r.legacyNumber && !!r.handle && recallable.get(r.number) === r.handle;
 	const out: V3Row[] = [];
@@ -542,6 +550,10 @@ export function windowRows(rows: readonly V3Row[], recent: number, ack: Readonly
 			continue;
 		}
 		const r = row.request;
+		if (pinnedRequest(r)) {
+			out.push({ request: { ...r } });
+			continue;
+		}
 		if (r.handle && ack.has(r.handle) && eligible(r)) {
 			out.push({ range: { first: r.number, last: r.number, kind: inWindow ? "ack" : "digested" } });
 			continue;
@@ -643,6 +655,14 @@ export function prepareV3(o: PrepareV3Options): PreparedV3 {
 		fresh.push({ number: maxNo, handle: handleFor(id), entryId: id, text: textOf(content) || (nonText ? "[non-text user content]" : "[empty user message]") });
 	}
 	rows.push(...fresh.map((r) => ({ request: r })));
+	// the first request is always resident: an older summary that digested it (or folded it as go-ahead) gets it back from the raw branch
+	const first = raw.find((r) => r.number === FIRST_REQUEST);
+	if (first) {
+		rows = rows.flatMap((r): V3Row[] => {
+			if (!("range" in r) || r.range.first > FIRST_REQUEST || r.range.last < FIRST_REQUEST) return [r];
+			return [{ request: fromRaw(first) }, ...(r.range.last > FIRST_REQUEST ? [{ range: { ...r.range, first: FIRST_REQUEST + 1 } }] : [])];
+		});
+	}
 	// requests show a Pi skill expansion as /skill:name plus the user's own text; recall returns the expansion
 	rows = rows.map((r) => {
 		if ("range" in r || r.request.sourceIncomplete || r.request.emergencyExcerpt) return r;
@@ -654,7 +674,7 @@ export function prepareV3(o: PrepareV3Options): PreparedV3 {
 	const ack = new Set<string>();
 	for (const h of o.acknowledgements ?? []) {
 		const r = freshByHandle.get(h);
-		if (r && r.text.length <= ACK_MAX_CHARS) ack.add(h);
+		if (r && !pinnedRequest(r) && r.text.length <= ACK_MAX_CHARS) ack.add(h);
 	}
 	rows = windowRows(rows, Infinity, ack, recallable);
 	// the digest: the previous items with the model's operations applied; a failed call applies none
@@ -769,12 +789,12 @@ export interface SummaryV3 {
 }
 
 /**
- * Fit the prepared summary. The base is the digest, the intents, the newest `recent` substantive requests, this slice's evidence and
+ * Fit the prepared summary. The base is the digest, the intents, the first request, the newest `recent` substantive requests, this slice's evidence and
  * the evidence that the digest names. Up to `soft`, the free room is filled: older requests (newest first) take up to REQUEST_SHARE of
  * it, then the evidence carried from earlier summaries (newest first), then more requests.
  * Above `hard` (the most the compacted view can take), in this order: evidence (oldest first), the extracted activity, the oldest resident requests that the
- * branch can return (they become digested ranges; the newest stays), the intent quotes, the digest sections (clipped, then omitted:
- * discarded, tests, architecture, decisions, open), then the resident requests are excerpted. If it still does not fit:
+ * branch can return (they become digested ranges; the newest and the first stay), the intent quotes, the digest sections (clipped, then
+ * omitted: discarded, tests, architecture, decisions, open), then the resident requests except the first are excerpted. If it still does not fit:
  * `request-budget-overflow`.
  */
 export function renderSummaryV3(prep: PreparedV3, opts: { soft: number; hard: number; file?: FileRecall }): SummaryV3 {
@@ -823,7 +843,7 @@ export function renderSummaryV3(prep: PreparedV3, opts: { soft: number; hard: nu
 		s.activity = undefined;
 		activityOmitted = true;
 	}
-	const eligible = (r: V3Request) => r.number > 0 && !r.legacyNumber && !!r.handle && prep.recallable.get(r.number) === r.handle;
+	const eligible = (r: V3Request) => r.number > 0 && !r.legacyNumber && !!r.handle && prep.recallable.get(r.number) === r.handle && !pinnedRequest(r);
 	while (size() > hard) {
 		const resident = s.rows.flatMap((r, i) => ("request" in r ? [i] : []));
 		const i = resident.slice(0, -1).find((k) => eligible((s.rows[k] as { request: V3Request }).request));
@@ -846,7 +866,7 @@ export function renderSummaryV3(prep: PreparedV3, opts: { soft: number; hard: nu
 	}
 	for (const r of s.rows) {
 		if (size() <= hard) break;
-		if (!("request" in r)) continue;
+		if (!("request" in r) || pinnedRequest(r.request)) continue;
 		const ex = formatRequestExcerpt(r.request.text, MIN_EXCERPT_CHARS, r.request.handle, opts.file);
 		if (ex.truncated) r.request = { ...r.request, text: ex.text, emergencyExcerpt: r.request.emergencyExcerpt ?? { originalChars: r.request.text.length } };
 	}

@@ -50,6 +50,9 @@ A failed call keeps the previous digest and marks it `possibly stale`.
 
 #### Requests in format v3
 
+- The first user request of the session (R1) always remains verbatim and whole: it is never folded as go-ahead only, digested,
+  or shortened to an excerpt, and it does not count toward the recent requests. An older summary that digested it gets it back
+  from the raw branch. A very long first request can push the summary over the room; it still stays whole.
 - At least 8 recent substantive requests remain verbatim (`PI_ZIP_SUM_V3_RECENT_REQUESTS`).
 - Older requests return newest-first if room remains.
 - Requests exceeding available room become `digested` ranges when verified against the raw branch.
@@ -65,7 +68,7 @@ A failed call keeps the previous digest and marks it `possibly stale`.
   Other outputs remain recallable by grep.
 - **Room target:** The summary targets at most 8,000 tokens (`PI_ZIP_SUM_V3_TARGET`).
 - **Hard room:** When context reaches the limit, code drops items in order:
-  evidence, oldest resident requests, intent quotes, digest sections, then request excerpts.
+  evidence, oldest resident requests except R1, intent quotes, digest sections, then request excerpts (never R1).
   Format v3 never fails with `request-budget-overflow`.
   It logs `overRoom` if the minimal summary exceeds the target limit.
 
