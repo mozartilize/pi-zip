@@ -4,6 +4,11 @@
 #   ./check.sh          full gate: frozen statements, forbidden constructs, build, audit, kernel re-check
 #   ./check.sh --quick  same without the leanchecker re-check
 #
+# Each leanchecker run gets its own memory-capped cgroup (a systemd user scope, swap off, the whole scope killed on OOM), so a module
+# too large for this machine fails its step instead of pushing the session into the global OOM killer. LEANCHECK_MEM_MAX sets the
+# cap (systemd size, e.g. 12G); the default is 80% of MemAvailable when the gate starts. LEANCHECK_TIMEOUT sets the per-module limit
+# in seconds (default 1800). Without a working `systemd-run --user` the re-check runs uncapped and says so.
+#
 # A statement is a `def <Name> : Prop` (Name = T<k>_<part>) in PiZip/Statements/*.lean, inside `namespace PiZip`.
 # Its proof is `theorem <Name>_proof : PiZip.<Name>`; a refutation is `theorem <Name>_false : ¬ PiZip.<Name>`.
 # Optional non-vacuity witness: `theorem <Name>_nonvacuous : ...` (the hypotheses can be met).
@@ -35,6 +40,11 @@ mods=$(find PiZip -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
 for m in $mods; do
   grep -qE "^import $m\s*$" PiZip.lean || note "module $m is not imported by PiZip.lean, so lake build would not check it"
 done
+# The root module only imports: it declares nothing for the kernel re-check to miss (step 6 checks each module above, not the root).
+if grep -vqE '^\s*(--.*|import\s+PiZip(\.[A-Za-z0-9_]+)+\s*)?$' PiZip.lean; then
+  grep -nvE '^\s*(--.*|import\s+PiZip(\.[A-Za-z0-9_]+)+\s*)?$' PiZip.lean
+  note "PiZip.lean holds more than imports and line comments (lines above)"
+fi
 
 echo "== 4. lake build"
 if lake build > audit/build.log 2>&1; then
@@ -90,8 +100,39 @@ done
 
 if [ $QUICK = 0 ]; then
   echo "== 6. kernel re-check (leanchecker) of every PiZip module"
-  for m in PiZip $mods; do
-    if ! out=$(timeout 1800 lake env leanchecker "$m" 2>&1); then echo "$out" | tail -5; note "leanchecker rejected $m"; fi
+  mem_cap=${LEANCHECK_MEM_MAX:-}
+  if [ -z "$mem_cap" ] && [ -r /proc/meminfo ]; then
+    avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    [ -n "$avail_kb" ] && mem_cap="$(( avail_kb * 8 / 10 / 1024 ))M"
+  fi
+  limit=${LEANCHECK_TIMEOUT:-1800}
+  capped=0
+  if [ -n "$mem_cap" ] && command -v systemd-run > /dev/null &&
+     systemd-run --user --scope --quiet -p MemoryMax=64M true > /dev/null 2>&1; then
+    capped=1
+    echo "(each module capped at $mem_cap, no swap, ${limit}s)"
+  else
+    echo "(no systemd user scope: leanchecker runs without a memory cap, ${limit}s)"
+  fi
+  # One module per run, in sequence. `leanchecker PiZip` would treat PiZip as a prefix and replay every PiZip.* module at once,
+  # each in its own task with its own copy of the imports (about 9 GB here); the root itself declares nothing (step 3).
+  for m in $mods; do
+    if [ $capped = 1 ]; then
+      out=$(systemd-run --user --scope --quiet -p MemoryMax="$mem_cap" -p MemorySwapMax=0 -p OOMPolicy=kill \
+        timeout "$limit" lake env leanchecker "$m" 2>&1)
+    else
+      out=$(timeout "$limit" lake env leanchecker "$m" 2>&1)
+    fi
+    rc=$?
+    [ $rc = 0 ] && continue
+    echo "$out" | tail -5
+    if [ $capped = 1 ] && [ $rc = 137 ]; then
+      note "leanchecker for $m exceeded the $mem_cap memory cap and was killed: not re-checked here (LEANCHECK_MEM_MAX raises the cap)"
+    elif [ $rc = 124 ]; then
+      note "leanchecker for $m did not finish in ${limit}s (near the memory cap it can thrash on mapped .olean pages)"
+    else
+      note "leanchecker rejected $m (exit $rc)"
+    fi
   done
   [ $fail = 0 ] && echo "leanchecker: all modules re-checked"
 fi

@@ -145,7 +145,11 @@ axiom checks. Mathlib results are checked Lean declarations. The only accepted
 logical axioms are `propext`, `Classical.choice`, and `Quot.sound`; all 23 audited
 results use only these. The build/import tools and check.sh determine what gets
 checked. PASS alone permits missing parts; the explicit zero-missing count and
-verified non-empty manifest matter here. leanchecker rechecked every module.
+verified non-empty manifest matter here. leanchecker rechecked every module. check.sh re-checks one module per run, in
+sequence, each in a memory-capped systemd user scope when one is available
+(`LEANCHECK_MEM_MAX`, default 80% of available memory): `leanchecker PiZip`
+would replay every `PiZip.*` module at once (about 9 GB), and the root module
+is required to hold only imports.
 
 A human must review fidelity to the English. Compare the quotations and added
 hypotheses in [Statements/R1](PiZip/Statements/R1.lean) with
