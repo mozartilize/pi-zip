@@ -39,6 +39,27 @@ const msgKey = (m: Any): string | null =>
 /** A retrieval note as first sent: its text and the message it follows, both frozen so later requests repeat it byte for byte. */
 interface StickyNote { anchor: string; prompt: string; kind: "pending" | "final"; text: string; ts: unknown }
 
+/**
+ * The run's prompt in `messages`. Another extension's context hook may decorate it (pi-auto-model-router appends a router note as
+ * an extra text block, as a new message object with the same timestamp), so the persisted branch's copy, which is undecorated, is
+ * matched first and found by its key. Without a branch, a message whose text is the prompt followed by more lines counts.
+ */
+function findPromptIndex(messages: Any[], idx: Map<string, number>, prompt: string, ours: WeakSet<object>, branch: Any[]): number {
+	let branchAt = -1;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const m = branch[i]?.type === "message" ? branch[i].message : null;
+		if (m?.role === "user" && textOf(m.content) === prompt) {
+			const k = msgKey(m);
+			const hit = k ? idx.get(k) : undefined;
+			if (hit !== undefined) { branchAt = hit; break; }
+		}
+	}
+	const exactAt = messages.findLastIndex((m: Any) => !ours.has(m) && m?.role === "user" && textOf(m.content) === prompt);
+	const best = Math.max(branchAt, exactAt);
+	if (best >= 0) return best;
+	return messages.findLastIndex((m: Any) => !ours.has(m) && m?.role === "user" && textOf(m.content).startsWith(`${prompt}\n`));
+}
+
 export class RequestNotes {
 	private sticky: StickyNote[] = [];
 	private readonly ours = new WeakSet<object>(); // messages this class adds: never an anchor
@@ -53,7 +74,8 @@ export class RequestNotes {
 			messages.forEach((m, i) => { const k = this.ours.has(m) ? null : msgKey(m); if (k) idx.set(k, i); });
 			const fresh: StickyNote[] = [];
 			const note = memory?.current(ctx) ?? null;
-			const at = note ? messages.findLastIndex((m: Any) => m?.role === "user" && textOf(m.content) === note.prompt) : -1;
+			const branch = note ? attempt(() => host.branch?.(ctx) ?? [], []) : [];
+			const at = note ? findPromptIndex(messages, idx, note.prompt, this.ours, branch) : -1;
 			const promptKey = at >= 0 ? msgKey(messages[at]) : null;
 			if (note && promptKey) {
 				const shown = (kind: StickyNote["kind"]) => this.sticky.some((s) => s.prompt === promptKey && s.kind === kind);

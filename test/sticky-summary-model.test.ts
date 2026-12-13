@@ -123,3 +123,62 @@ test("pending and late findings stay byte-identical across runs and rebuilt mess
 	expect(new RequestNotes(() => {}).withMemory(next, ctx, null, host)).toBeNull();
 	expect(errors).toEqual([]);
 });
+
+test("withMemory injects notes even when another extension decorates the prompt in the context hook", () => {
+	const errors: Any[] = [];
+	const ctx = { model: { contextWindow: 1_000_000 } };
+	const msg = (role: string, timestamp: number, content: Any) => ({ role, timestamp, content: typeof content === "string" ? [{ type: "text", text: content }] : content });
+	// 1. Persisted branch resolves the newer repeated prompt by msgKey even when an extension prepends text to it.
+	// An earlier turn with the exact same prompt already has a final note, so falling back to the earlier exact match would suppress the new note.
+	const notes1 = new RequestNotes((e) => errors.push(e));
+	let injected = 0;
+	const branch = [
+		{ type: "message", message: msg("user", 100, "Review more data first") },
+		{ type: "message", message: msg("assistant", 101, "old answer") },
+		{ type: "message", message: msg("user", 200, "Review more data first") },
+		{ type: "message", message: msg("assistant", 201, "working") },
+	];
+	const host1 = { inRun: true, reserve: () => 0, scaleOf: () => UNIT, branch: () => branch } as Any;
+	const mem0 = { current: () => ({ prompt: "Review more data first", text: "old finding", found: true }), injected: () => {}, reinjected: () => {}, cancelRetrieval: () => {} };
+	expect(notes1.withMemory([msg("user", 100, "Review more data first"), msg("assistant", 101, "old answer")], ctx, mem0, { ...host1, branch: () => branch.slice(0, 2) })).not.toBeNull();
+	const mem1 = { current: () => ({ prompt: "Review more data first", text: "finding 1", found: true }), injected: () => { injected++; }, reinjected: () => {}, cancelRetrieval: () => {} };
+	const wire1 = [
+		msg("user", 100, "Review more data first"),
+		msg("assistant", 101, "old answer"),
+		msg("user", 200, "Router: prepended\nReview more data first"), // prepended: neither === nor startsWith matches
+		msg("assistant", 201, "working"),
+	];
+	const out1 = notes1.withMemory(wire1, ctx, mem1, host1)!;
+	expect(out1.map((m) => m.content[0].text)).toEqual([
+		"Review more data first", "old answer", "old finding", "Router: prepended\nReview more data first", "working", "finding 1",
+	]);
+	expect(out1.at(-1)?.timestamp).toBe(200);
+	expect(injected).toBe(1);
+	// A later call keeps both notes anchored once and does not duplicate the new one.
+	expect(notes1.withMemory(wire1, ctx, mem1, host1)?.map((m) => m.content[0].text)).toEqual(out1.map((m) => m.content[0].text));
+	expect(injected).toBe(1);
+
+	// 2. Without a persisted branch, a prompt with an appended extension text block still matches via fallback.
+	const notes2 = new RequestNotes((e) => errors.push(e));
+	const host2 = { inRun: true, reserve: () => 0, scaleOf: () => UNIT } as Any;
+	const mem2 = { current: () => ({ prompt: "Review more data first", text: "finding 2", found: true }), injected: () => {}, reinjected: () => {}, cancelRetrieval: () => {} };
+	const wire2 = [
+		msg("user", 300, [{ type: "text", text: "Review more data first" }, { type: "text", text: "Router: The router tools are off." }]),
+		msg("assistant", 301, "working"),
+	];
+	const out2 = notes2.withMemory(wire2, ctx, mem2, host2)!;
+	expect(out2.at(-1)?.content[0]?.text).toBe("finding 2");
+
+	// 3. A later message that merely starts with a short prompt's words is not the prompt.
+	const notes3 = new RequestNotes((e) => errors.push(e));
+	const mem3 = { current: () => ({ prompt: "ok", text: "finding 3", found: true }), injected: () => {}, reinjected: () => {}, cancelRetrieval: () => {} };
+	const wire3 = [
+		msg("user", 400, [{ type: "text", text: "ok" }, { type: "text", text: "Router: The router tools are off." }]),
+		msg("assistant", 401, "working"),
+		msg("user", 402, "ok, also check the logs"),
+	];
+	const out3 = notes3.withMemory(wire3, ctx, mem3, host2)!;
+	expect(out3.map((m) => m.content.at(-1).text)).toEqual(["Router: The router tools are off.", "working", "ok, also check the logs", "finding 3"]);
+	expect(out3.at(-1)?.timestamp).toBe(400);
+	expect(errors).toEqual([]);
+});

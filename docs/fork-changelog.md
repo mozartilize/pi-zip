@@ -6,6 +6,10 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 - A prompt that is only an expanded skill (no text of its own) is a continuation of the request before it, decided without the
   planner call. Before, the planner got an empty request, returned no queries, and the record was logged as a plan error.
+- A prepared retrieval note is injected even when another extension decorated the prompt in `context_with_system`.
+  pi-auto-model-router appends its router-tools note to the prompt as an extra text block; the prompt then no longer matched
+  the note's text, and in one run a prepared note waited through 9 tool calls and was never sent. The prompt is now found by
+  the key of its undecorated copy on the persisted branch, else as a message whose text is the prompt followed by more lines.
 - Notes no longer cite internal evidence IDs (`E1`, `E2`, ...) in their text: the instructions forbid it, and `parseReply`
   replaces a leaked ID with that item's handle unless the token is literal text in the cited evidence or that item.
 - The planner no longer requests `reasoning: "off"` on `reasonsByDefault` models (such as GitHub Copilot on the Responses API,
