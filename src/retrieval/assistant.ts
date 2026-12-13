@@ -71,7 +71,8 @@ EVALUATION RULES:
 4. TEMPORAL SUPERSEDING: Each item shows when it was recorded and what it answered. A later conclusion, the recent context, or the new request
    supersedes earlier statements. Do not report a superseded conclusion as current.
 5. CITATION PURITY: List only needed items, each once, with the specific dependency as the reason. Cite only needed IDs in findings and folded.
-   If any citation is not needed, code drops the entire finding.
+   If any citation is not needed, code drops the entire finding. Never mention internal evidence IDs (E1, E2, ...) in finding summaries
+   or folded reasons; the main agent does not see them—put IDs only in the "evidence" field.
 
 Reply with JSON only:
 {"needed":[{"evidence":"E1","known":"no","reason":"specific dependency"}],"findings":[{"summary":"1-2 sentence factual summary","evidence":["E1"],"status":"historical|uncertain"}],"folded":[{"evidence":"E2","reason":"needed exact detail"}]}
@@ -236,11 +237,25 @@ export function parseReply(reply: string, evidence: Evidence[], requestId: strin
 		// Do not strip a rejected citation and retain a claim that might depend on it.
 		return rejected ? [] : ids.map((ref) => byRef.get(ref)!.handle);
 	};
+	// Replace leaked internal evidence IDs (E1, E2, ...) in prose with their recallable handle unless the literal token is in the evidence.
+	const rewriteRefs = (text: string, citedIds: string[]): string => {
+		const corpus = citedIds.map((id) => byRef.get(id)?.excerpt ?? "").join("\n");
+		return text.replace(/\bE\d+\b/g, (ref) => {
+			const item = byRef.get(ref);
+			if (!item) return ref;
+			const re = new RegExp(`\\b${ref}\\b`);
+			return re.test(corpus) || re.test(item.excerpt ?? "") ? ref : item.handle;
+		});
+	};
 	const findings = (Array.isArray(j.findings) ? j.findings : []).flatMap((f: Any) => {
+		const ids = Array.isArray(f?.evidence) ? f.evidence : [f?.evidence];
 		const sourceHandles = refs(f?.evidence);
-		return sourceHandles.length ? [{ summary: String(f?.summary ?? ""), sourceHandles, status: f?.status }] : [];
+		return sourceHandles.length ? [{ summary: rewriteRefs(String(f?.summary ?? ""), ids), sourceHandles, status: f?.status }] : [];
 	});
-	const foldedCandidates = (Array.isArray(j.folded) ? j.folded : []).flatMap((f: Any) => refs(f?.evidence).map((handle) => ({ handle, tool: "", reason: String(f?.reason ?? "") })));
+	const foldedCandidates = (Array.isArray(j.folded) ? j.folded : []).flatMap((f: Any) => {
+		const ids = Array.isArray(f?.evidence) ? f.evidence : [f?.evidence];
+		return refs(f?.evidence).map((handle) => ({ handle, tool: "", reason: rewriteRefs(String(f?.reason ?? ""), ids) }));
+	});
 	return validate({ requestId, ledgerRevision: revision, findings, foldedCandidates }, evidence, drops);
 }
 

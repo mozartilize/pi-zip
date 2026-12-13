@@ -762,10 +762,10 @@ describe("packet validation", () => {
 			{ evidence: "E99", reason: "never retrieved" },
 		];
 		const refs = [["E1"], ["E2"], ["E3"], ["E4"], ["E5"], ["E6"], ["E1", "E2"], ["E1", "E99"]];
-		const reply = JSON.stringify({ needed, findings: refs.map((ids) => ({ summary: ids.join(), evidence: ids })),
+		const reply = JSON.stringify({ needed, findings: refs.map((ids, i) => ({ summary: `finding-${i}`, evidence: ids })),
 			folded: evidence.map((e) => ({ evidence: e.ref, reason: "detail" })) });
 		const packet = parseReply(reply, evidence, "r", "v", drops, decisions)!;
-		expect(packet.findings.map((f) => f.summary)).toEqual(["E1"]);
+		expect(packet.findings.map((f) => f.sourceHandles)).toEqual([["aaaaaaaaa1"]]);
 		expect(packet.foldedCandidates.map((f) => f.handle)).toEqual(["aaaaaaaaa1"]);
 		expect(decisions).toEqual([
 			{ ref: "E1", need: "Y", reason: "Current task needs the failure line." },
@@ -789,13 +789,39 @@ describe("packet validation", () => {
 			{ evidence: "E4", known: " No ", reason: "case and spaces are tolerated" },
 			{ evidence: "E5", reason: "field absent" },
 		];
-		const reply = JSON.stringify({ needed, findings: evidence.map((e) => ({ summary: e.ref, evidence: [e.ref] })) });
+		const reply = JSON.stringify({ needed, findings: evidence.map((e, i) => ({ summary: `finding-${i + 1}`, evidence: [e.ref] })) });
 		const packet = parseReply(reply, evidence, "r", "v", undefined, decisions)!;
-		expect(packet.findings.map((f) => f.summary)).toEqual(["E1", "E4", "E5"]);
+		expect(packet.findings.map((f) => f.sourceHandles)).toEqual([["aaaaaaaaa1"], ["aaaaaaaaa4"], ["aaaaaaaaa5"]]);
 		expect(decisions.filter((d) => d.need === "N")).toEqual([
 			{ ref: "E2", need: "N", reason: "known=recent: stated in the last answer" },
 			{ ref: "E3", need: "N", reason: "known=workspace: old copy of the SQL" },
 		]);
+	});
+
+	test("leaked internal E# refs in finding summaries and folded reasons are rewritten to handles unless literal in evidence", () => {
+		const evidence = [
+			ev({ ref: "E1", handle: "aaaaaaaaa1", excerpt: "planner latency was 9533 ms" }),
+			ev({ ref: "E2", handle: "aaaaaaaaa2", folded: true, excerpt: "full log output" }),
+			ev({ ref: "E3", handle: "aaaaaaaaa3", excerpt: "Excel cell E3 holds the total" }),
+		];
+		const reply = JSON.stringify({
+			needed: [
+				{ evidence: "E1", known: "no", reason: "latency" },
+				{ evidence: "E2", known: "no", reason: "log" },
+				{ evidence: "E3", known: "no", reason: "formula" },
+			],
+			findings: [
+				{ summary: "Recorded in E1 after E2E tests; error E99 was absent.", evidence: ["E1"] },
+				{ summary: "Cell E3 holds the total.", evidence: ["E3"] },
+			],
+			folded: [{ evidence: "E2", reason: "Check raw lines in E2 for details." }],
+		});
+		const packet = parseReply(reply, evidence, "r", "v")!;
+		expect(packet.findings.map((f) => f.summary)).toEqual([
+			"Recorded in aaaaaaaaa1 after E2E tests; error E99 was absent.",
+			"Cell E3 holds the total.",
+		]);
+		expect(packet.foldedCandidates.map((f) => f.reason)).toEqual(["Check raw lines in aaaaaaaaa2 for details."]);
 	});
 
 	test("the old per-item format grants nothing: an items list is not a needed list", () => {

@@ -4,6 +4,8 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Unreleased
 
+- Notes no longer cite internal evidence IDs (`E1`, `E2`, ...) in their text: the instructions forbid it, and `parseReply`
+  replaces a leaked ID with that item's handle unless the token is literal text in the cited evidence or that item.
 - The planner no longer requests `reasoning: "off"` on `reasonsByDefault` models (such as GitHub Copilot on the Responses API,
   where `pi-ai` omits `params.reasoning` and Copilot falls back to its default reasoning effort). Over 289 logged planner calls
   on `gpt-6-luna` the output was ~4× the visible reply (p50 6.9 s); one identical probe call took 6.1 s at "off" and 2.2 s at
