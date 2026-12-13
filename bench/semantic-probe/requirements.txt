@@ -1,0 +1,10 @@
+# Pinned local inference stack for the probe. CPU wheels only: no CUDA download, no cloud inference.
+#   uv venv .local-probe/venv
+#   uv pip install --python .local-probe/venv/bin/python -r bench/semantic-probe/requirements.txt \
+#       --extra-index-url https://download.pytorch.org/whl/cpu
+# Versions resolved and measured on 2026-10-26 (torch 2.14.1+cpu, 20 CPU threads).
+sentence-transformers==6.2.0
+transformers==5.20.2
+torch==2.14.1+cpu
+numpy==2.5.4
+huggingface-hub==2.3.0
