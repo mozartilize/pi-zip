@@ -14,6 +14,9 @@ Upstream releases remain in [CHANGELOG.md](../CHANGELOG.md).
   and the digest must be current.
 - `switch_quality` follows every final switch decision for 20 requests (recalls, rereads, recovery requests and their cost,
   user corrections, `turnEndWithin`) with a replay anchor, to re-estimate `Q` and measure what it leaves out.
+- Lean statements T11 and T12 cover Model S. T12_iv refutes an earlier justification, "`turn_end` applies the switch's
+  summary right after request 1"; T12_ii proves the above-threshold rule is cheaper whenever `turn_end` applies it later.
+
 - A prompt that is only an expanded skill (no text of its own) is a continuation of the request before it, decided without the
   planner call. Before, the planner got an empty request, returned no queries, and the record was logged as a plan error.
 - A prepared retrieval note is injected even when another extension decorated the prompt in `context_with_system`.

@@ -22,6 +22,17 @@ The recorded full run is [verification/full-gate.txt](verification/full-gate.txt
 CHECK: statements 23, proved 22, refuted 1, missing 0, gate PASS
 ```
 
+This fork adds T11 and T12 (Model S, the cold-switch compaction rule) in its own
+files: [ModelS](PiZip/ModelS.lean), [ModelSK](PiZip/ModelSK.lean),
+[Statements/R2](PiZip/Statements/R2.lean) and [Statements/R3](PiZip/Statements/R3.lean)
+(all four frozen), [Proofs/T11](PiZip/Proofs/T11.lean), [Proofs/T12](PiZip/Proofs/T12.lean),
+[Sanity2](PiZip/Sanity2.lean) and [Sanity3](PiZip/Sanity3.lean). With them the
+gate checks 32 parts: 30 PROVED, two REFUTED (T5_v as above, and T12_iv, a claim
+an earlier fork version relied on), zero missing
+([verification/fork-gate.txt](verification/fork-gate.txt)). The English
+statements and their limits are in [docs/fork-design.md](../docs/fork-design.md).
+The supplementary Nanoda export below predates T11 and does not cover it.
+
 ## Statement coverage
 
 T2 uses the one-decision Model C (and its explicitly stated fluid continuation
